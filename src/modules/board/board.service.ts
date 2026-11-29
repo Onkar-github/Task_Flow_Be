@@ -3,6 +3,7 @@ import { prisma } from "../../config/database.js";
 import { AppError } from "../../utils/app-error.js";
 import { handlePrismaError } from "../../utils/prisma-error.js";
 import { requireWorkspaceRole } from "../workspace/workspace.authorization.js";
+import { createActivity } from "../activity/activity.service.js";
 
 import type {
   CreateBoardInput,
@@ -28,7 +29,7 @@ export const createBoard = async (
     );
 
     try {
-      return await tx.board.create({
+      const createdBoard = await tx.board.create({
         data: {
           name: input.name,
           description: input.description,
@@ -64,6 +65,20 @@ export const createBoard = async (
           },
         },
       });
+
+      await createActivity(tx, {
+        workspaceId,
+        boardId: createdBoard.id,
+        actorId: userId,
+        action: "BOARD_CREATED",
+        entityType: "BOARD",
+        entityId: createdBoard.id,
+        metadata: {
+          name: createdBoard.name,
+        },
+      });
+
+      return createdBoard;
     } catch (error) {
       handlePrismaError(error, {
         P2002: {
@@ -172,8 +187,25 @@ export const updateBoard = async (
       MANAGE_ROLES,
     );
 
+    const lockedBoards = await tx.$queryRaw<Array<{
+      id: string;
+      name: string;
+      description: string | null;
+    }>>`
+      SELECT "id", "name", "description"
+      FROM "Board"
+      WHERE "id" = ${boardId}::uuid
+        AND "workspaceId" = ${workspaceId}::uuid
+        AND "archivedAt" IS NULL
+      FOR UPDATE
+    `;
+    const existingBoard = lockedBoards[0];
+    if (!existingBoard) {
+      throw new AppError("Board not found", 404);
+    }
+
     try {
-      return await tx.board.update({
+      const updatedBoard = await tx.board.update({
         where: {
           id: boardId,
           workspaceId,
@@ -193,6 +225,34 @@ export const updateBoard = async (
           updatedAt: true,
         },
       });
+
+      const changes: Record<string, { old: string | null; new: string | null }> = {};
+      if (input.name !== undefined && input.name !== existingBoard.name) {
+        changes.name = { old: existingBoard.name, new: input.name };
+      }
+      if (
+        input.description !== undefined &&
+        input.description !== existingBoard.description
+      ) {
+        changes.description = {
+          old: existingBoard.description,
+          new: input.description,
+        };
+      }
+
+      if (Object.keys(changes).length > 0) {
+        await createActivity(tx, {
+          workspaceId,
+          boardId,
+          actorId: userId,
+          action: "BOARD_UPDATED",
+          entityType: "BOARD",
+          entityId: boardId,
+          metadata: { changes },
+        });
+      }
+
+      return updatedBoard;
     } catch (error) {
       handlePrismaError(error, {
         P2002: {
@@ -223,16 +283,17 @@ export const archiveBoard = async (
       MANAGE_ROLES,
     );
 
-    const board = await tx.board.findFirst({
-      where: {
-        id: boardId,
-        workspaceId,
-      },
-      select: {
-        id: true,
-        archivedAt: true,
-      },
-    });
+    const lockedBoards = await tx.$queryRaw<Array<{
+      id: string;
+      archivedAt: Date | null;
+    }>>`
+      SELECT "id", "archivedAt"
+      FROM "Board"
+      WHERE "id" = ${boardId}::uuid
+        AND "workspaceId" = ${workspaceId}::uuid
+      FOR UPDATE
+    `;
+    const board = lockedBoards[0];
 
     if (!board) {
       throw new AppError("Board not found", 404);
@@ -242,7 +303,7 @@ export const archiveBoard = async (
       throw new AppError("Board is already archived", 409);
     }
 
-    return tx.board.update({
+    const archivedBoard = await tx.board.update({
       where: {
         id: boardId,
       },
@@ -256,6 +317,18 @@ export const archiveBoard = async (
         updatedAt: true,
       },
     });
+
+    await createActivity(tx, {
+      workspaceId,
+      boardId,
+      actorId: userId,
+      action: "BOARD_ARCHIVED",
+      entityType: "BOARD",
+      entityId: boardId,
+      metadata: { name: archivedBoard.name },
+    });
+
+    return archivedBoard;
   });
 };
 
@@ -273,16 +346,17 @@ export const restoreBoard = async (
       MANAGE_ROLES,
     );
 
-    const board = await tx.board.findFirst({
-      where: {
-        id: boardId,
-        workspaceId,
-      },
-      select: {
-        id: true,
-        archivedAt: true,
-      },
-    });
+    const lockedBoards = await tx.$queryRaw<Array<{
+      id: string;
+      archivedAt: Date | null;
+    }>>`
+      SELECT "id", "archivedAt"
+      FROM "Board"
+      WHERE "id" = ${boardId}::uuid
+        AND "workspaceId" = ${workspaceId}::uuid
+      FOR UPDATE
+    `;
+    const board = lockedBoards[0];
 
     if (!board) {
       throw new AppError("Board not found", 404);
@@ -292,7 +366,7 @@ export const restoreBoard = async (
       throw new AppError("Board is not archived", 409);
     }
 
-    return tx.board.update({
+    const restoredBoard = await tx.board.update({
       where: {
         id: boardId,
       },
@@ -306,6 +380,18 @@ export const restoreBoard = async (
         updatedAt: true,
       },
     });
+
+    await createActivity(tx, {
+      workspaceId,
+      boardId,
+      actorId: userId,
+      action: "BOARD_RESTORED",
+      entityType: "BOARD",
+      entityId: boardId,
+      metadata: { name: restoredBoard.name },
+    });
+
+    return restoredBoard;
   });
 };
 
@@ -347,6 +433,16 @@ export const deleteBoard = async (
     // Explicit deletion order is required because all dependent relations use Restrict.
     await tx.task.deleteMany({ where: { boardId } });
     await tx.boardColumn.deleteMany({ where: { boardId } });
+
+    await createActivity(tx, {
+      workspaceId,
+      boardId,
+      actorId: userId,
+      action: "BOARD_DELETED",
+      entityType: "BOARD",
+      entityId: boardId,
+      metadata: { name: board.name },
+    });
 
     return tx.board.delete({
       where: { id: boardId },

@@ -1,6 +1,7 @@
 import type { RequestHandler } from "express";
-
 import { AppError } from "../../utils/app-error.js";
+import { getRouteParam } from "../../utils/request-helpers.js";
+
 import { 
     createWorkspaceSchema, 
     updateWorkspaceSchema,
@@ -150,18 +151,6 @@ export const updateWorkspaceController: RequestHandler = async (
   } catch (error) {
     next(error);
   }
-};
-
-// Helper for Express 5 route parameters.
-const getRouteParam = (
-  value: string | string[] | undefined,
-  name: string,
-): string => {
-  if (typeof value !== "string" || !value.trim()) {
-    throw new AppError(`Invalid ${name}`, 400);
-  }
-
-  return value;
 };
 
 export const getWorkspaceMembersController: RequestHandler =

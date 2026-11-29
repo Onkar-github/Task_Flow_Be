@@ -1,7 +1,6 @@
 
 import type { RequestHandler } from "express";
-
-import { AppError } from "../../utils/app-error.js";
+import { getRouteParam, getAuthenticatedUserId } from "../../utils/request-helpers.js";
 
 import {
   createColumnSchema,
@@ -17,24 +16,7 @@ import {
   reorderColumns,
 } from "./column.service.js";
 
-const getRouteParam = (
-  value: string | string[] | undefined,
-  name: string,
-): string => {
-  if (typeof value !== "string" || !value.trim()) {
-    throw new AppError(`Invalid ${name}`, 400);
-  }
 
-  return value;
-};
-
-const getUserId = (userId: string | undefined): string => {
-  if (!userId) {
-    throw new AppError("Authentication required", 401);
-  }
-
-  return userId;
-};
 
 // POST: Create column
 export const createColumnController: RequestHandler = async (
@@ -43,7 +25,7 @@ export const createColumnController: RequestHandler = async (
 ) => {
   const workspaceId = getRouteParam(req.params.workspaceId, "workspace ID");
   const boardId = getRouteParam(req.params.boardId, "board ID");
-  const userId = getUserId(req.session.userId);
+  const userId = getAuthenticatedUserId(req.session.userId);
 
   const input = createColumnSchema.parse(req.body);
 
@@ -68,7 +50,7 @@ export const getBoardColumnsController: RequestHandler = async (
 ) => {
   const workspaceId = getRouteParam(req.params.workspaceId, "workspace ID");
   const boardId = getRouteParam(req.params.boardId, "board ID");
-  const userId = getUserId(req.session.userId);
+  const userId = getAuthenticatedUserId(req.session.userId);
 
   const columns = await getBoardColumns(
     workspaceId,
@@ -90,7 +72,7 @@ export const updateColumnController: RequestHandler = async (
   const workspaceId = getRouteParam(req.params.workspaceId, "workspace ID");
   const boardId = getRouteParam(req.params.boardId, "board ID");
   const columnId = getRouteParam(req.params.columnId, "column ID");
-  const userId = getUserId(req.session.userId);
+  const userId = getAuthenticatedUserId(req.session.userId);
 
   const input = updateColumnSchema.parse(req.body);
 
@@ -117,7 +99,7 @@ export const deleteColumnController: RequestHandler = async (
   const workspaceId = getRouteParam(req.params.workspaceId, "workspace ID");
   const boardId = getRouteParam(req.params.boardId, "board ID");
   const columnId = getRouteParam(req.params.columnId, "column ID");
-  const userId = getUserId(req.session.userId);
+  const userId = getAuthenticatedUserId(req.session.userId);
 
   const column = await deleteColumn(
     workspaceId,
@@ -140,7 +122,7 @@ export const reorderColumnsController: RequestHandler = async (
 ) => {
   const workspaceId = getRouteParam(req.params.workspaceId, "workspace ID");
   const boardId = getRouteParam(req.params.boardId, "board ID");
-  const userId = getUserId(req.session.userId);
+  const userId = getAuthenticatedUserId(req.session.userId);
 
   const input = reorderColumnsSchema.parse(req.body);
 

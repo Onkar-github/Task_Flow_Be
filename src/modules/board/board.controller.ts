@@ -1,5 +1,6 @@
 
 import type { RequestHandler } from "express";
+import { getRouteParam } from "../../utils/request-helpers.js";
 import { AppError } from "../../utils/app-error.js";
 
 import {
@@ -16,17 +17,6 @@ import {
   restoreBoard,
   deleteBoard,
 } from "./board.service.js";
-
-const getRouteParam = (
-  value: string | string[] | undefined,
-  name: string,
-): string => {
-  if (typeof value !== "string" || !value.trim()) {
-    throw new AppError(`Invalid ${name}`, 400);
-  }
-
-  return value;
-};
 
 // POST /workspaces/:workspaceId/boards
 export const createBoardController: RequestHandler =
@@ -133,7 +123,7 @@ export const getBoardByIdController: RequestHandler =
 export const updateBoardController: RequestHandler =
   async (req, res, next) => {
     try {
-      const userId = req.session.userId;
+      const userId = getRouteParam(req.session.userId, "user ID");
 
       if (!userId) {
         throw new AppError("Authentication required", 401);

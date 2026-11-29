@@ -1,4 +1,3 @@
-
 import express, {
   type ErrorRequestHandler,
   type RequestHandler,
@@ -11,6 +10,8 @@ import workspaceRouter from "./modules/workspace/workspace.routes.js";
 import boardRouter from "./modules/board/board.routes.js";
 import columnRouter from "./modules/column/column.routes.js";
 import taskRouter from "./modules/task/task.routes.js";
+import activityRouter from "./modules/activity/activity.routes.js";
+import notificationRouter from "./modules/notification/notification.routes.js";
 import { AppError } from "./utils/app-error.js";
 import { sessionMiddleware } from "./config/session.js";
 import { ZodError } from "zod";
@@ -34,6 +35,8 @@ app.use("/api/v1/workspaces", workspaceRouter);
 app.use("/api/v1", boardRouter);
 app.use("/api/v1", columnRouter);
 app.use("/api/v1", taskRouter);
+app.use("/api/v1", activityRouter);
+app.use("/api/v1", notificationRouter);
 
 // Handle unknown routes.
 const notFoundHandler: RequestHandler = (req, res) => {
@@ -80,7 +83,6 @@ const errorHandler: ErrorRequestHandler = (
       success: false,
       message: "Invalid JSON request body",
     });
-
   }
 
   console.error("Unhandled application error:", error);

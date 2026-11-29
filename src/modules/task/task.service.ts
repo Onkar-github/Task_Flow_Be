@@ -2,6 +2,8 @@ import { prisma } from "../../config/database.js";
 import { AppError } from "../../utils/app-error.js";
 import type { Prisma, TaskPriority } from "../../generated/prisma/client.js";
 import { requireWorkspaceRole } from "../workspace/workspace.authorization.js";
+import { createActivity } from "../activity/activity.service.js";
+import { createNotification } from "../notification/notification.service.js";
 import type {
   CreateTaskInput,
   MoveTaskInput,
@@ -149,6 +151,20 @@ export const createTask = async (
       select: { id: true },
     });
 
+    await createActivity(tx, {
+      workspaceId,
+      boardId,
+      actorId: userId,
+      action: "TASK_CREATED",
+      entityType: "TASK",
+      entityId: createdTask.id,
+      metadata: {
+        title: input.title,
+        priority: input.priority ?? "MEDIUM",
+        columnId: input.columnId,
+      },
+    });
+
     return createdTask.id;
   });
 
@@ -220,7 +236,14 @@ export const updateTask = async (
 
     const existingTask = await tx.task.findFirst({
       where: { id: taskId, boardId },
-      select: { id: true },
+      select: {
+        id: true,
+        title: true,
+        description: true,
+        priority: true,
+        dueDate: true,
+        assigneeId: true,
+      },
     });
     if (!existingTask) throw new AppError("Task not found", 404);
 
@@ -246,6 +269,94 @@ export const updateTask = async (
       data,
       select: { id: true },
     });
+
+    // Record ordinary field changes separately from assignment changes so
+    // consumers can render precise, human-readable activity entries.
+    const changes: Record<string, { old: string | number | null; new: string | number | null }> = {};
+
+    if (input.title !== undefined && input.title !== existingTask.title) {
+      changes.title = { old: existingTask.title, new: input.title };
+    }
+    if (input.description !== undefined && input.description !== existingTask.description) {
+      changes.description = { old: existingTask.description, new: input.description };
+    }
+    if (input.priority !== undefined && input.priority !== existingTask.priority) {
+      changes.priority = { old: existingTask.priority, new: input.priority };
+    }
+    if (input.dueDate !== undefined) {
+      const oldDueDate = existingTask.dueDate?.toISOString() ?? null;
+      const newDueDate = input.dueDate === null ? null : new Date(input.dueDate).toISOString();
+      if (oldDueDate !== newDueDate) {
+        changes.dueDate = { old: oldDueDate, new: newDueDate };
+      }
+    }
+
+    if (Object.keys(changes).length > 0) {
+      await createActivity(tx, {
+        workspaceId,
+        boardId,
+        actorId: userId,
+        action: "TASK_UPDATED",
+        entityType: "TASK",
+        entityId: taskId,
+        metadata: { changes },
+      });
+    }
+
+    if (
+      input.assigneeId !== undefined &&
+      input.assigneeId !== existingTask.assigneeId
+    ) {
+      const isUnassigned = input.assigneeId === null;
+      const assignmentActivity = await createActivity(tx, {
+        workspaceId,
+        boardId,
+        actorId: userId,
+        action: isUnassigned ? "TASK_UNASSIGNED" : "TASK_ASSIGNED",
+        entityType: "TASK",
+        entityId: taskId,
+        metadata: {
+          previousAssigneeId: existingTask.assigneeId,
+          newAssigneeId: input.assigneeId,
+        },
+      });
+
+      // Notify the newly assigned user. Do not notify the actor when they
+      // assign the task to themselves.
+      if (input.assigneeId !== null && input.assigneeId !== userId) {
+        await createNotification(tx, {
+          workspaceId, 
+          recipientId: input.assigneeId,
+          actorId: userId,
+          activityLogId: assignmentActivity.id,
+          type: "TASK_ASSIGNED",
+          title: "You've been assigned a task",
+          message: `You were assigned to "${existingTask.title}".`,
+          entityType: "TASK",
+          entityId: taskId,
+        });
+      }
+
+      // Notify the previous assignee when explicitly unassigned. Do not
+      // notify the actor if they are removing themselves from the task.
+      if (
+        isUnassigned &&
+        existingTask.assigneeId !== null &&
+        existingTask.assigneeId !== userId
+      ) {
+        await createNotification(tx, {
+          workspaceId,
+          recipientId: existingTask.assigneeId,
+          actorId: userId,
+          activityLogId: assignmentActivity.id,
+          type: "TASK_UNASSIGNED",
+          title: "You've been unassigned from a task",
+          message: `You are no longer assigned to "${existingTask.title}".`,
+          entityType: "TASK",
+          entityId: taskId,
+        });
+      }
+    }
 
     return updatedTask.id;
   });
@@ -277,6 +388,20 @@ export const deleteTask = async (
       where: { id: task.id },
       select: { id: true, title: true, boardId: true, columnId: true },
     });
+
+    await createActivity(tx, {
+      workspaceId,
+      boardId,
+      actorId: userId,
+      action: "TASK_DELETED",
+      entityType: "TASK",
+      entityId: deleted.id,
+      metadata: {
+        title: deleted.title,
+        columnId: deleted.columnId,
+      },
+    });
+
     await compactColumnPositions(tx, task.columnId);
     return deleted;
   });
@@ -295,7 +420,7 @@ export const moveTask = async (
 
     const task = await tx.task.findFirst({
       where: { id: taskId, boardId },
-      select: { id: true, columnId: true },
+      select: { id: true, columnId: true, position: true },
     });
     if (!task) throw new AppError("Task not found", 404);
 
@@ -338,6 +463,22 @@ export const moveTask = async (
       await tx.task.update({
         where: { id: item.id },
         data: { position },
+      });
+    }
+
+    if (!sameColumn) {
+      await createActivity(tx, {
+        workspaceId,
+        boardId,
+        actorId: userId,
+        action: "TASK_MOVED",
+        entityType: "TASK",
+        entityId: taskId,
+        metadata: {
+          previousColumnId: task.columnId,
+          newColumnId: input.targetColumnId,
+          newPosition: input.position,
+        },
       });
     }
 

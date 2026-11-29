@@ -3,6 +3,7 @@ import { prisma } from "../../config/database.js";
 import { AppError } from "../../utils/app-error.js";
 import { handlePrismaError } from "../../utils/prisma-error.js";
 import { requireWorkspaceRole } from "../workspace/workspace.authorization.js";
+import { createActivity } from "../activity/activity.service.js";
 
 import type {
     CreateColumnInput,
@@ -46,6 +47,27 @@ const requireBoardAccess = async (
     return board;
 };
 
+// Acquire the parent Board row lock before any column mutation.
+// This follows the shared board-mutation serialization policy.
+const lockActiveBoard = async (
+    tx: Parameters<typeof requireWorkspaceRole>[0],
+    workspaceId: string,
+    boardId: string,
+) => {
+    const rows = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT "id"
+        FROM "Board"
+        WHERE "id" = ${boardId}::uuid
+          AND "workspaceId" = ${workspaceId}::uuid
+          AND "archivedAt" IS NULL
+        FOR UPDATE
+    `;
+
+    if (rows.length === 0) {
+        throw new AppError("Board not found", 404);
+    }
+};
+
 // Create a column.
 export const createColumn = async (
     workspaceId: string,
@@ -62,6 +84,8 @@ export const createColumn = async (
             MANAGE_ROLES,
         );
 
+        await lockActiveBoard(tx, workspaceId, boardId);
+
         const lastColumn = await tx.boardColumn.aggregate({
             where: { boardId },
             _max: { position: true },
@@ -70,7 +94,7 @@ export const createColumn = async (
         const position = (lastColumn._max.position ?? -1) + 1;
 
         try {
-            return await tx.boardColumn.create({
+            const createdColumn = await tx.boardColumn.create({
                 data: {
                     name: input.name,
                     boardId,
@@ -85,6 +109,21 @@ export const createColumn = async (
                     updatedAt: true,
                 },
             });
+
+            await createActivity(tx, {
+                workspaceId,
+                boardId,
+                actorId: userId,
+                action: "COLUMN_CREATED",
+                entityType: "COLUMN",
+                entityId: createdColumn.id,
+                metadata: {
+                    name: createdColumn.name,
+                    position: createdColumn.position,
+                },
+            });
+
+            return createdColumn;
         } catch (error) {
             handlePrismaError(error, {
                 P2002: {
@@ -147,12 +186,14 @@ export const updateColumn = async (
             MANAGE_ROLES,
         );
 
+        await lockActiveBoard(tx, workspaceId, boardId);
+
         const column = await tx.boardColumn.findFirst({
             where: {
                 id: columnId,
                 boardId,
             },
-            select: { id: true },
+            select: { id: true, name: true },
         });
 
         if (!column) {
@@ -160,7 +201,7 @@ export const updateColumn = async (
         }
 
         try {
-            return await tx.boardColumn.update({
+            const updatedColumn = await tx.boardColumn.update({
                 where: { id: columnId },
                 data: { name: input.name },
                 select: {
@@ -172,6 +213,27 @@ export const updateColumn = async (
                     updatedAt: true,
                 },
             });
+
+            if (column.name !== updatedColumn.name) {
+                await createActivity(tx, {
+                    workspaceId,
+                    boardId,
+                    actorId: userId,
+                    action: "COLUMN_UPDATED",
+                    entityType: "COLUMN",
+                    entityId: columnId,
+                    metadata: {
+                        changes: {
+                            name: {
+                                old: column.name,
+                                new: updatedColumn.name,
+                            },
+                        },
+                    },
+                });
+            }
+
+            return updatedColumn;
         } catch (error) {
             handlePrismaError(error, {
                 P2002: {
@@ -240,6 +302,18 @@ export const deleteColumn = async (
       select: { id: true, name: true, boardId: true },
     });
 
+    await createActivity(tx, {
+      workspaceId,
+      boardId,
+      actorId: userId,
+      action: "COLUMN_DELETED",
+      entityType: "COLUMN",
+      entityId: deletedColumn.id,
+      metadata: {
+        name: deletedColumn.name,
+      },
+    });
+
     const remainingColumns = await tx.boardColumn.findMany({
       where: { boardId },
       orderBy: [
@@ -277,6 +351,8 @@ export const reorderColumns = async (
             boardId,
             MANAGE_ROLES,
         );
+
+        await lockActiveBoard(tx, workspaceId, boardId);
 
         const existingColumns = await tx.boardColumn.findMany({
             where: { boardId },

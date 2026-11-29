@@ -21,6 +21,46 @@ enum TaskPriority {
   URGENT
 }
 
+enum ActivityAction {
+  WORKSPACE_UPDATED
+  MEMBER_ADDED
+  MEMBER_REMOVED
+  MEMBER_ROLE_CHANGED
+
+  BOARD_CREATED
+  BOARD_UPDATED
+  BOARD_ARCHIVED
+  BOARD_RESTORED
+  BOARD_DELETED
+
+  COLUMN_CREATED
+  COLUMN_UPDATED
+  COLUMN_DELETED
+
+  TASK_CREATED
+  TASK_UPDATED
+  TASK_MOVED
+  TASK_ASSIGNED
+  TASK_UNASSIGNED
+  TASK_DELETED
+}
+
+enum ActivityEntityType {
+  WORKSPACE
+  MEMBER
+  BOARD
+  COLUMN
+  TASK
+}
+
+enum NotificationType {
+  TASK_ASSIGNED
+  TASK_UNASSIGNED
+  WORKSPACE_INVITATION
+  ROLE_CHANGED
+  TASK_MENTIONED
+}
+
 model Session {
   sid    String   @id @db.VarChar
   sess   Json
@@ -39,10 +79,13 @@ model User {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  memberships   WorkspaceMember[]
-  createdBoards Board[]           @relation("BoardCreator")
-  createdTasks  Task[]            @relation("TaskCreator")
-  assignedTasks Task[]            @relation("TaskAssignee")
+  memberships           WorkspaceMember[]
+  createdBoards         Board[]           @relation("BoardCreator")
+  createdTasks          Task[]            @relation("TaskCreator")
+  assignedTasks         Task[]            @relation("TaskAssignee")
+  activityLogs          ActivityLog[]     @relation("ActivityActor")
+  notificationsReceived Notification[]    @relation("NotificationRecipient")
+  notificationsActed    Notification[]    @relation("NotificationActor")
 }
 
 model Workspace {
@@ -53,8 +96,10 @@ model Workspace {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  members WorkspaceMember[]
-  boards  Board[]
+  members       WorkspaceMember[]
+  boards        Board[]
+  activityLogs  ActivityLog[]
+  notifications Notification[]
 }
 
 model WorkspaceMember {
@@ -138,4 +183,55 @@ model Task {
   @@index([assigneeId])
   @@index([createdById])
   @@index([dueDate])
+}
+
+model ActivityLog {
+  id          String  @id @default(uuid()) @db.Uuid
+  workspaceId String  @db.Uuid
+  // Intentionally not a foreign key: preserve history after a board is permanently deleted.
+  boardId     String? @db.Uuid
+  actorId     String? @db.Uuid
+
+  action     ActivityAction
+  entityType ActivityEntityType
+  // Intentionally not a foreign key: the referenced task/board/column/member may be deleted.
+  entityId   String             @db.Uuid
+  metadata   Json?
+  createdAt  DateTime           @default(now())
+
+  workspace     Workspace      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  actor         User?          @relation("ActivityActor", fields: [actorId], references: [id], onDelete: SetNull)
+  notifications Notification[]
+
+  @@index([workspaceId, createdAt, id])
+  @@index([workspaceId, boardId, createdAt, id])
+  @@index([entityType, entityId, createdAt, id])
+}
+
+model Notification {
+  id            String  @id @default(uuid()) @db.Uuid
+  workspaceId   String  @db.Uuid
+  recipientId   String  @db.Uuid
+  actorId       String? @db.Uuid
+  activityLogId String? @db.Uuid
+
+  type    NotificationType
+  title   String
+  message String
+
+  entityType ActivityEntityType?
+  // Intentionally not a foreign key: notifications can retain a historical target reference.
+  entityId   String?             @db.Uuid
+
+  isRead    Boolean   @default(false)
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  workspace Workspace    @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  recipient User         @relation("NotificationRecipient", fields: [recipientId], references: [id], onDelete: Restrict)
+  actor     User?        @relation("NotificationActor", fields: [actorId], references: [id], onDelete: SetNull)
+  activity  ActivityLog? @relation(fields: [activityLogId], references: [id], onDelete: SetNull)
+
+  @@index([recipientId, isRead, createdAt, id])
+  @@index([activityLogId])
 }
