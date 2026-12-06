@@ -4,6 +4,11 @@ import { AppError } from "../../utils/app-error.js";
 import { handlePrismaError } from "../../utils/prisma-error.js";
 import { requireWorkspaceRole } from "../workspace/workspace.authorization.js";
 import { createActivity } from "../activity/activity.service.js";
+import {
+  emitBoardAndWorkspaceEvent,
+  emitWorkspaceEvent,
+  removeBoardRoomSubscribers,
+} from "../realtime/realtime.service.js";
 
 import type {
   CreateBoardInput,
@@ -20,13 +25,8 @@ export const createBoard = async (
   userId: string,
   input: CreateBoardInput,
 ) => {
-  return prisma.$transaction(async (tx) => {
-    await requireWorkspaceRole(
-      tx,
-      userId,
-      workspaceId,
-      MANAGE_ROLES,
-    );
+  const createdBoard = await prisma.$transaction(async (tx) => {
+    await requireWorkspaceRole(tx, userId, workspaceId, MANAGE_ROLES);
 
     try {
       const createdBoard = await tx.board.create({
@@ -35,7 +35,6 @@ export const createBoard = async (
           description: input.description,
           workspaceId,
           createdById: userId,
-
           columns: {
             create: [
               { name: "To Do", position: 0 },
@@ -54,14 +53,8 @@ export const createBoard = async (
           createdAt: true,
           updatedAt: true,
           columns: {
-            orderBy: {
-              position: "asc",
-            },
-            select: {
-              id: true,
-              name: true,
-              position: true,
-            },
+            orderBy: { position: "asc" },
+            select: { id: true, name: true, position: true },
           },
         },
       });
@@ -73,26 +66,36 @@ export const createBoard = async (
         action: "BOARD_CREATED",
         entityType: "BOARD",
         entityId: createdBoard.id,
-        metadata: {
-          name: createdBoard.name,
-        },
+        metadata: { name: createdBoard.name },
       });
 
       return createdBoard;
     } catch (error) {
       handlePrismaError(error, {
         P2002: {
-          message:
-            "A board with this name already exists in this workspace",
+          message: "A board with this name already exists in this workspace",
           statusCode: 409,
         },
       });
+      throw error;
     }
   });
+
+  emitWorkspaceEvent("board:created", {
+    workspaceId,
+    boardId: createdBoard.id,
+    actorId: userId,
+    entityId: createdBoard.id,
+    metadata: {
+      name: createdBoard.name,
+      columnIds: createdBoard.columns.map((column) => column.id),
+    },
+  });
+
+  return createdBoard;
 };
 
 
-// 2. List active boards
 export const getWorkspaceBoards = async (
   workspaceId: string,
   userId: string,
@@ -179,13 +182,10 @@ export const updateBoard = async (
   userId: string,
   input: UpdateBoardInput,
 ) => {
-  return prisma.$transaction(async (tx) => {
-    await requireWorkspaceRole(
-      tx,
-      userId,
-      workspaceId,
-      MANAGE_ROLES,
-    );
+  let eventChanges: Record<string, { old: string | null; new: string | null }> = {};
+
+  const updatedBoard = await prisma.$transaction(async (tx) => {
+    await requireWorkspaceRole(tx, userId, workspaceId, MANAGE_ROLES);
 
     const lockedBoards = await tx.$queryRaw<Array<{
       id: string;
@@ -200,20 +200,12 @@ export const updateBoard = async (
       FOR UPDATE
     `;
     const existingBoard = lockedBoards[0];
-    if (!existingBoard) {
-      throw new AppError("Board not found", 404);
-    }
+    if (!existingBoard) throw new AppError("Board not found", 404);
 
     try {
       const updatedBoard = await tx.board.update({
-        where: {
-          id: boardId,
-          workspaceId,
-          archivedAt: null,
-        },
-        data: {
-          ...input,
-        },
+        where: { id: boardId, workspaceId, archivedAt: null },
+        data: { ...input },
         select: {
           id: true,
           name: true,
@@ -226,21 +218,20 @@ export const updateBoard = async (
         },
       });
 
-      const changes: Record<string, { old: string | null; new: string | null }> = {};
       if (input.name !== undefined && input.name !== existingBoard.name) {
-        changes.name = { old: existingBoard.name, new: input.name };
+        eventChanges.name = { old: existingBoard.name, new: input.name };
       }
       if (
         input.description !== undefined &&
         input.description !== existingBoard.description
       ) {
-        changes.description = {
+        eventChanges.description = {
           old: existingBoard.description,
           new: input.description,
         };
       }
 
-      if (Object.keys(changes).length > 0) {
+      if (Object.keys(eventChanges).length > 0) {
         await createActivity(tx, {
           workspaceId,
           boardId,
@@ -248,7 +239,7 @@ export const updateBoard = async (
           action: "BOARD_UPDATED",
           entityType: "BOARD",
           entityId: boardId,
-          metadata: { changes },
+          metadata: { changes: eventChanges },
         });
       }
 
@@ -259,29 +250,33 @@ export const updateBoard = async (
           message: "A board with this name already exists in this workspace",
           statusCode: 409,
         },
-        P2025: {
-          message: "Board not found",
-          statusCode: 404,
-        },
+        P2025: { message: "Board not found", statusCode: 404 },
       });
+      throw error;
     }
-
   });
+
+  if (Object.keys(eventChanges).length > 0) {
+    emitBoardAndWorkspaceEvent("board:updated", {
+      workspaceId,
+      boardId,
+      actorId: userId,
+      entityId: boardId,
+      metadata: { changes: eventChanges },
+    });
+  }
+
+  return updatedBoard;
 };
 
-// 5. Archive board
+
 export const archiveBoard = async (
   workspaceId: string,
   boardId: string,
   userId: string,
 ) => {
-  return prisma.$transaction(async (tx) => {
-    await requireWorkspaceRole(
-      tx,
-      userId,
-      workspaceId,
-      MANAGE_ROLES,
-    );
+  const archivedBoard = await prisma.$transaction(async (tx) => {
+    await requireWorkspaceRole(tx, userId, workspaceId, MANAGE_ROLES);
 
     const lockedBoards = await tx.$queryRaw<Array<{
       id: string;
@@ -295,27 +290,13 @@ export const archiveBoard = async (
     `;
     const board = lockedBoards[0];
 
-    if (!board) {
-      throw new AppError("Board not found", 404);
-    }
-
-    if (board.archivedAt) {
-      throw new AppError("Board is already archived", 409);
-    }
+    if (!board) throw new AppError("Board not found", 404);
+    if (board.archivedAt) throw new AppError("Board is already archived", 409);
 
     const archivedBoard = await tx.board.update({
-      where: {
-        id: boardId,
-      },
-      data: {
-        archivedAt: new Date(),
-      },
-      select: {
-        id: true,
-        name: true,
-        archivedAt: true,
-        updatedAt: true,
-      },
+      where: { id: boardId },
+      data: { archivedAt: new Date() },
+      select: { id: true, name: true, archivedAt: true, updatedAt: true },
     });
 
     await createActivity(tx, {
@@ -330,21 +311,27 @@ export const archiveBoard = async (
 
     return archivedBoard;
   });
+
+  emitBoardAndWorkspaceEvent("board:archived", {
+    workspaceId,
+    boardId,
+    actorId: userId,
+    entityId: boardId,
+    metadata: { name: archivedBoard.name },
+  });
+  await removeBoardRoomSubscribers(workspaceId, boardId);
+
+  return archivedBoard;
 };
 
-// 6. Restore board
+
 export const restoreBoard = async (
   workspaceId: string,
   boardId: string,
   userId: string,
 ) => {
-  return prisma.$transaction(async (tx) => {
-    await requireWorkspaceRole(
-      tx,
-      userId,
-      workspaceId,
-      MANAGE_ROLES,
-    );
+  const restoredBoard = await prisma.$transaction(async (tx) => {
+    await requireWorkspaceRole(tx, userId, workspaceId, MANAGE_ROLES);
 
     const lockedBoards = await tx.$queryRaw<Array<{
       id: string;
@@ -358,27 +345,13 @@ export const restoreBoard = async (
     `;
     const board = lockedBoards[0];
 
-    if (!board) {
-      throw new AppError("Board not found", 404);
-    }
-
-    if (!board.archivedAt) {
-      throw new AppError("Board is not archived", 409);
-    }
+    if (!board) throw new AppError("Board not found", 404);
+    if (!board.archivedAt) throw new AppError("Board is not archived", 409);
 
     const restoredBoard = await tx.board.update({
-      where: {
-        id: boardId,
-      },
-      data: {
-        archivedAt: null,
-      },
-      select: {
-        id: true,
-        name: true,
-        archivedAt: true,
-        updatedAt: true,
-      },
+      where: { id: boardId },
+      data: { archivedAt: null },
+      select: { id: true, name: true, archivedAt: true, updatedAt: true },
     });
 
     await createActivity(tx, {
@@ -393,19 +366,27 @@ export const restoreBoard = async (
 
     return restoredBoard;
   });
+
+  emitBoardAndWorkspaceEvent("board:restored", {
+    workspaceId,
+    boardId,
+    actorId: userId,
+    entityId: boardId,
+    metadata: { name: restoredBoard.name },
+  });
+
+  return restoredBoard;
 };
 
-// 7. Permanently delete board (Owner only)
+
 export const deleteBoard = async (
   workspaceId: string,
   boardId: string,
   userId: string,
 ) => {
-  return prisma.$transaction(async (tx) => {
-    // Only the workspace Owner can permanently delete a board.
+  const deletedBoard = await prisma.$transaction(async (tx) => {
     await requireWorkspaceRole(tx, userId, workspaceId, ["OWNER"]);
 
-    // Lock the board row so task/column mutations cannot race with deletion.
     const rows = await tx.$queryRaw<Array<{
       id: string;
       name: string;
@@ -419,10 +400,7 @@ export const deleteBoard = async (
     `;
 
     const board = rows[0];
-    if (!board) {
-      throw new AppError("Board not found", 404);
-    }
-
+    if (!board) throw new AppError("Board not found", 404);
     if (!board.archivedAt) {
       throw new AppError(
         "Board must be archived before it can be permanently deleted",
@@ -430,7 +408,6 @@ export const deleteBoard = async (
       );
     }
 
-    // Explicit deletion order is required because all dependent relations use Restrict.
     await tx.task.deleteMany({ where: { boardId } });
     await tx.boardColumn.deleteMany({ where: { boardId } });
 
@@ -446,13 +423,19 @@ export const deleteBoard = async (
 
     return tx.board.delete({
       where: { id: boardId },
-      select: {
-        id: true,
-        name: true,
-        workspaceId: true,
-      },
+      select: { id: true, name: true, workspaceId: true },
     });
   });
-};
 
+  emitBoardAndWorkspaceEvent("board:deleted", {
+    workspaceId,
+    boardId,
+    actorId: userId,
+    entityId: boardId,
+    metadata: { name: deletedBoard.name },
+  });
+  await removeBoardRoomSubscribers(workspaceId, boardId);
+
+  return deletedBoard;
+};
 

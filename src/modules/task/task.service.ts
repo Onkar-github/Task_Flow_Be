@@ -3,7 +3,7 @@ import { AppError } from "../../utils/app-error.js";
 import type { Prisma, TaskPriority } from "../../generated/prisma/client.js";
 import { requireWorkspaceRole } from "../workspace/workspace.authorization.js";
 import { createActivity } from "../activity/activity.service.js";
-import { createNotification } from "../notification/notification.service.js";
+import { emitBoardEvent } from "../realtime/realtime.service.js";
 import type {
   CreateTaskInput,
   MoveTaskInput,
@@ -168,8 +168,22 @@ export const createTask = async (
     return createdTask.id;
   });
 
-  // Load relations after the transaction has committed. This avoids relation
-  // loading on the interactive transaction's single PostgreSQL connection.
+  // Emit immediately after commit. The event contains identifiers/metadata;
+  // clients can fetch the authoritative task representation through REST.
+  emitBoardEvent("task:created", {
+    workspaceId,
+    boardId,
+    actorId: userId,
+    entityId: createdTaskId,
+    metadata: {
+      title: input.title,
+      columnId: input.columnId,
+      priority: input.priority ?? "MEDIUM",
+    },
+  });
+
+  // Load relations outside the transaction to preserve the existing pg adapter
+  // workaround for relation loading on interactive transaction connections.
   const task = await prisma.task.findUnique({
     where: { id: createdTaskId },
     include: taskInclude,
@@ -231,6 +245,8 @@ export const updateTask = async (
   userId: string,
   input: UpdateTaskInput,
 ) => {
+  let eventMetadata: Record<string, unknown> = {};
+
   const updatedTaskId = await prisma.$transaction(async (tx) => {
     await requireBoardRole(tx, workspaceId, boardId, userId, TASK_WRITE_ROLES, true);
 
@@ -308,7 +324,7 @@ export const updateTask = async (
       input.assigneeId !== existingTask.assigneeId
     ) {
       const isUnassigned = input.assigneeId === null;
-      const assignmentActivity = await createActivity(tx, {
+      await createActivity(tx, {
         workspaceId,
         boardId,
         actorId: userId,
@@ -320,45 +336,31 @@ export const updateTask = async (
           newAssigneeId: input.assigneeId,
         },
       });
-
-      // Notify the newly assigned user. Do not notify the actor when they
-      // assign the task to themselves.
-      if (input.assigneeId !== null && input.assigneeId !== userId) {
-        await createNotification(tx, {
-          workspaceId, 
-          recipientId: input.assigneeId,
-          actorId: userId,
-          activityLogId: assignmentActivity.id,
-          type: "TASK_ASSIGNED",
-          title: "You've been assigned a task",
-          message: `You were assigned to "${existingTask.title}".`,
-          entityType: "TASK",
-          entityId: taskId,
-        });
-      }
-
-      // Notify the previous assignee when explicitly unassigned. Do not
-      // notify the actor if they are removing themselves from the task.
-      if (
-        isUnassigned &&
-        existingTask.assigneeId !== null &&
-        existingTask.assigneeId !== userId
-      ) {
-        await createNotification(tx, {
-          workspaceId,
-          recipientId: existingTask.assigneeId,
-          actorId: userId,
-          activityLogId: assignmentActivity.id,
-          type: "TASK_UNASSIGNED",
-          title: "You've been unassigned from a task",
-          message: `You are no longer assigned to "${existingTask.title}".`,
-          entityType: "TASK",
-          entityId: taskId,
-        });
-      }
     }
 
+    eventMetadata = {
+      changedFields: Object.keys(changes),
+      assignmentChanged:
+        input.assigneeId !== undefined &&
+        input.assigneeId !== existingTask.assigneeId,
+      ...(input.assigneeId !== undefined &&
+      input.assigneeId !== existingTask.assigneeId
+        ? {
+            previousAssigneeId: existingTask.assigneeId,
+            newAssigneeId: input.assigneeId,
+          }
+        : {}),
+    };
+
     return updatedTask.id;
+  });
+
+  emitBoardEvent("task:updated", {
+    workspaceId,
+    boardId,
+    actorId: userId,
+    entityId: updatedTaskId,
+    metadata: eventMetadata,
   });
 
   const task = await prisma.task.findUnique({
@@ -375,7 +377,7 @@ export const deleteTask = async (
   taskId: string,
   userId: string,
 ) => {
-  return prisma.$transaction(async (tx) => {
+  const deleted = await prisma.$transaction(async (tx) => {
     await requireBoardRole(tx, workspaceId, boardId, userId, TASK_WRITE_ROLES, true);
 
     const task = await tx.task.findFirst({
@@ -405,6 +407,16 @@ export const deleteTask = async (
     await compactColumnPositions(tx, task.columnId);
     return deleted;
   });
+
+  emitBoardEvent("task:deleted", {
+    workspaceId,
+    boardId,
+    actorId: userId,
+    entityId: deleted.id,
+    metadata: { title: deleted.title, columnId: deleted.columnId },
+  });
+
+  return deleted;
 };
 
 export const moveTask = async (
@@ -414,6 +426,8 @@ export const moveTask = async (
   userId: string,
   input: MoveTaskInput,
 ) => {
+  let moveMetadata: Record<string, unknown> = {};
+
   const movedTaskId = await prisma.$transaction(async (tx) => {
     await requireBoardRole(tx, workspaceId, boardId, userId, TASK_WRITE_ROLES, true);
     await ensureColumnBelongsToBoard(tx, boardId, input.targetColumnId);
@@ -482,7 +496,22 @@ export const moveTask = async (
       });
     }
 
+    moveMetadata = {
+      previousColumnId: task.columnId,
+      newColumnId: input.targetColumnId,
+      previousPosition: task.position,
+      newPosition: input.position,
+    };
+
     return taskId;
+  });
+
+  emitBoardEvent("task:moved", {
+    workspaceId,
+    boardId,
+    actorId: userId,
+    entityId: movedTaskId,
+    metadata: moveMetadata,
   });
 
   const task = await prisma.task.findUnique({
@@ -530,6 +559,14 @@ export const reorderTasks = async (
 
   if (reorderedTaskIds.length === 0) return [];
 
+  emitBoardEvent("task:reordered", {
+    workspaceId,
+    boardId,
+    actorId: userId,
+    entityId: columnId,
+    metadata: { columnId, taskIds: reorderedTaskIds },
+  });
+
   const tasks = await prisma.task.findMany({
     where: {
       boardId,
@@ -540,9 +577,11 @@ export const reorderTasks = async (
   });
 
   const tasksById = new Map(tasks.map((task) => [task.id, task]));
-  return reorderedTaskIds.map((id) => {
+  const reorderedTasks = reorderedTaskIds.map((id) => {
     const task = tasksById.get(id);
     if (!task) throw new AppError("Task not found after reordering", 404);
     return task;
   });
+
+  return reorderedTasks;
 };

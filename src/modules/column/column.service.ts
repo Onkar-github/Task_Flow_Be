@@ -4,6 +4,7 @@ import { AppError } from "../../utils/app-error.js";
 import { handlePrismaError } from "../../utils/prisma-error.js";
 import { requireWorkspaceRole } from "../workspace/workspace.authorization.js";
 import { createActivity } from "../activity/activity.service.js";
+import { emitBoardEvent } from "../realtime/realtime.service.js";
 
 import type {
     CreateColumnInput,
@@ -75,31 +76,19 @@ export const createColumn = async (
     userId: string,
     input: CreateColumnInput,
 ) => {
-    return prisma.$transaction(async (tx) => {
-        await requireBoardAccess(
-            tx,
-            userId,
-            workspaceId,
-            boardId,
-            MANAGE_ROLES,
-        );
-
+    const createdColumn = await prisma.$transaction(async (tx) => {
+        await requireBoardAccess(tx, userId, workspaceId, boardId, MANAGE_ROLES);
         await lockActiveBoard(tx, workspaceId, boardId);
 
         const lastColumn = await tx.boardColumn.aggregate({
             where: { boardId },
             _max: { position: true },
         });
-
         const position = (lastColumn._max.position ?? -1) + 1;
 
         try {
             const createdColumn = await tx.boardColumn.create({
-                data: {
-                    name: input.name,
-                    boardId,
-                    position,
-                },
+                data: { name: input.name, boardId, position },
                 select: {
                     id: true,
                     name: true,
@@ -131,11 +120,25 @@ export const createColumn = async (
                     statusCode: 409,
                 },
             });
+            throw error;
         }
     });
+
+    emitBoardEvent("column:created", {
+        workspaceId,
+        boardId,
+        actorId: userId,
+        entityId: createdColumn.id,
+        metadata: {
+            name: createdColumn.name,
+            position: createdColumn.position,
+        },
+    });
+
+    return createdColumn;
 };
 
-// Get all columns in a board.
+
 export const getBoardColumns = async (
     workspaceId: string,
     boardId: string,
@@ -177,28 +180,19 @@ export const updateColumn = async (
     userId: string,
     input: UpdateColumnInput,
 ) => {
-    return prisma.$transaction(async (tx) => {
-        await requireBoardAccess(
-            tx,
-            userId,
-            workspaceId,
-            boardId,
-            MANAGE_ROLES,
-        );
+    let changed = false;
+    let oldName = "";
 
+    const updatedColumn = await prisma.$transaction(async (tx) => {
+        await requireBoardAccess(tx, userId, workspaceId, boardId, MANAGE_ROLES);
         await lockActiveBoard(tx, workspaceId, boardId);
 
         const column = await tx.boardColumn.findFirst({
-            where: {
-                id: columnId,
-                boardId,
-            },
+            where: { id: columnId, boardId },
             select: { id: true, name: true },
         });
 
-        if (!column) {
-            throw new AppError("Column not found", 404);
-        }
+        if (!column) throw new AppError("Column not found", 404);
 
         try {
             const updatedColumn = await tx.boardColumn.update({
@@ -215,6 +209,8 @@ export const updateColumn = async (
             });
 
             if (column.name !== updatedColumn.name) {
+                changed = true;
+                oldName = column.name;
                 await createActivity(tx, {
                     workspaceId,
                     boardId,
@@ -224,10 +220,7 @@ export const updateColumn = async (
                     entityId: columnId,
                     metadata: {
                         changes: {
-                            name: {
-                                old: column.name,
-                                new: updatedColumn.name,
-                            },
+                            name: { old: column.name, new: updatedColumn.name },
                         },
                     },
                 });
@@ -241,11 +234,25 @@ export const updateColumn = async (
                     statusCode: 409,
                 },
             });
+            throw error;
         }
     });
+
+    if (changed) {
+        emitBoardEvent("column:updated", {
+            workspaceId,
+            boardId,
+            actorId: userId,
+            entityId: columnId,
+            metadata: {
+                changes: { name: { old: oldName, new: updatedColumn.name } },
+            },
+        });
+    }
+
+    return updatedColumn;
 };
 
-// Delete a column.
 
 export const deleteColumn = async (
   workspaceId: string,
@@ -253,17 +260,10 @@ export const deleteColumn = async (
   columnId: string,
   userId: string,
 ) => {
-  return prisma.$transaction(async (tx) => {
-    await requireBoardAccess(
-      tx,
-      userId,
-      workspaceId,
-      boardId,
-      MANAGE_ROLES,
-    );
+  const deletedColumn = await prisma.$transaction(async (tx) => {
+    await requireBoardAccess(tx, userId, workspaceId, boardId, MANAGE_ROLES);
 
-    // Coordinate with task create/move/delete and board deletion.
-    // All these operations lock the parent board row first.
+    // All task/column mutations serialize on the parent Board row.
     const boardRows = await tx.$queryRaw<Array<{ id: string }>>`
       SELECT "id"
       FROM "Board"
@@ -272,24 +272,15 @@ export const deleteColumn = async (
         AND "archivedAt" IS NULL
       FOR UPDATE
     `;
-
-    if (boardRows.length === 0) {
-      throw new AppError("Board not found", 404);
-    }
+    if (boardRows.length === 0) throw new AppError("Board not found", 404);
 
     const column = await tx.boardColumn.findFirst({
       where: { id: columnId, boardId },
       select: { id: true, name: true, boardId: true },
     });
+    if (!column) throw new AppError("Column not found", 404);
 
-    if (!column) {
-      throw new AppError("Column not found", 404);
-    }
-
-    const taskCount = await tx.task.count({
-      where: { boardId, columnId },
-    });
-
+    const taskCount = await tx.task.count({ where: { boardId, columnId } });
     if (taskCount > 0) {
       throw new AppError(
         "Cannot delete a column that contains tasks. Move or delete its tasks first.",
@@ -309,9 +300,7 @@ export const deleteColumn = async (
       action: "COLUMN_DELETED",
       entityType: "COLUMN",
       entityId: deletedColumn.id,
-      metadata: {
-        name: deletedColumn.name,
-      },
+      metadata: { name: deletedColumn.name },
     });
 
     const remainingColumns = await tx.boardColumn.findMany({
@@ -333,36 +322,34 @@ export const deleteColumn = async (
 
     return deletedColumn;
   });
+
+  emitBoardEvent("column:deleted", {
+    workspaceId,
+    boardId,
+    actorId: userId,
+    entityId: deletedColumn.id,
+    metadata: { name: deletedColumn.name },
+  });
+
+  return deletedColumn;
 };
 
 
-// Reorder all columns in a board.
 export const reorderColumns = async (
     workspaceId: string,
     boardId: string,
     userId: string,
     input: ReorderColumnsInput,
 ) => {
-    return prisma.$transaction(async (tx) => {
-        await requireBoardAccess(
-            tx,
-            userId,
-            workspaceId,
-            boardId,
-            MANAGE_ROLES,
-        );
-
+    const reorderedColumns = await prisma.$transaction(async (tx) => {
+        await requireBoardAccess(tx, userId, workspaceId, boardId, MANAGE_ROLES);
         await lockActiveBoard(tx, workspaceId, boardId);
 
         const existingColumns = await tx.boardColumn.findMany({
             where: { boardId },
             select: { id: true },
         });
-
-        const existingIds = new Set(
-            existingColumns.map((column) => column.id),
-        );
-
+        const existingIds = new Set(existingColumns.map((column) => column.id));
         const requestedIds = new Set(input.columnIds);
 
         if (
@@ -395,4 +382,15 @@ export const reorderColumns = async (
             },
         });
     });
+
+    emitBoardEvent("column:reordered", {
+        workspaceId,
+        boardId,
+        actorId: userId,
+        entityId: boardId,
+        metadata: { columnIds: reorderedColumns.map((column) => column.id) },
+    });
+
+    return reorderedColumns;
 };
+

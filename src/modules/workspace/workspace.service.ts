@@ -3,6 +3,7 @@ import { prisma } from "../../config/database.js";
 import { AppError } from "../../utils/app-error.js";
 import { createActivity } from "../activity/activity.service.js";
 import { createNotification } from "../notification/notification.service.js";
+import { removeUserFromWorkspaceRooms } from "../realtime/realtime.service.js";
 import type {
   AddWorkspaceMemberInput,
   CreateWorkspaceInput,
@@ -384,7 +385,7 @@ export const removeWorkspaceMember = async (
   requesterId: string,
   memberId: string,
 ) => {
-  return prisma.$transaction(async (tx) => {
+  const result = await prisma.$transaction(async (tx) => {
     await lockWorkspace(tx, workspaceId);
     const requester = await requireWorkspaceRole(
       tx, requesterId, workspaceId, ["OWNER", "ADMIN"],
@@ -427,7 +428,14 @@ export const removeWorkspaceMember = async (
     await tx.workspaceMember.delete({ where: { id: target.id } });
     return { removedMember: target };
   });
+
+  // Revoke all existing real-time subscriptions only after membership removal
+  // has committed. If the transaction rolls back, sockets remain untouched.
+  await removeUserFromWorkspaceRooms(result.removedMember.userId, workspaceId);
+
+  return result;
 };
+
 
 export const transferWorkspaceOwnership = async (
   workspaceId: string,

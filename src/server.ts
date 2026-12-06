@@ -1,26 +1,27 @@
+import { createServer } from "node:http";
 
 import app from "./app.js";
 import { env } from "./config/env.js";
+import { initializeSocket } from "./config/socket.js";
 
-const server = app.listen(env.PORT, () => {
+const httpServer = createServer(app);
+const io = initializeSocket(httpServer);
+
+httpServer.listen(env.PORT, () => {
   console.log(
     `AI Task Flow API running on http://localhost:${env.PORT}`,
   );
 
   console.log(`Environment: ${env.NODE_ENV}`);
+  console.log("Socket.IO server initialized.");
 });
 
-// Graceful shutdown.
+// Graceful shutdown closes active Socket.IO connections and the HTTP server.
 const shutdown = (signal: string) => {
   console.log(`${signal} received. Shutting down server...`);
 
-  server.close((error) => {
-    if (error) {
-      console.error("Error during server shutdown:", error);
-      process.exit(1);
-    }
-
-    console.log("HTTP server closed successfully.");
+  io.close(() => {
+    console.log("Socket.IO and HTTP server closed successfully.");
     process.exit(0);
   });
 };
