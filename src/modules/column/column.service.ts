@@ -1,4 +1,5 @@
 
+import { Prisma } from "../../generated/prisma/client.js";
 import { prisma } from "../../config/database.js";
 import { AppError } from "../../utils/app-error.js";
 import { handlePrismaError } from "../../utils/prisma-error.js";
@@ -48,25 +49,59 @@ const requireBoardAccess = async (
     return board;
 };
 
-// Acquire the parent Board row lock before any column mutation.
-// This follows the shared board-mutation serialization policy.
+// Acquire the parent Board row lock before any column mutation without forcing
+// an unnecessary Workspace lock on single-board column operations.
 const lockActiveBoard = async (
-    tx: Parameters<typeof requireWorkspaceRole>[0],
+    tx: Prisma.TransactionClient,
+    userId: string,
     workspaceId: string,
     boardId: string,
+    allowedRoles: readonly ("OWNER" | "ADMIN" | "MEMBER" | "VIEWER")[],
 ) => {
+    await requireWorkspaceRole(tx, userId, workspaceId, allowedRoles);
+
     const rows = await tx.$queryRaw<Array<{ id: string }>>`
         SELECT "id"
         FROM "Board"
         WHERE "id" = ${boardId}::uuid
           AND "workspaceId" = ${workspaceId}::uuid
           AND "archivedAt" IS NULL
-        FOR UPDATE
+        FOR NO KEY UPDATE
     `;
 
     if (rows.length === 0) {
         throw new AppError("Board not found", 404);
     }
+};
+
+const batchUpdateColumnPositions = async (
+    tx: Prisma.TransactionClient,
+    updates: Array<{ id: string; position: number }>,
+) => {
+    if (updates.length === 0) {
+        return;
+    }
+
+    if (updates.length === 1) {
+        const only = updates[0]!;
+        await tx.boardColumn.update({
+            where: { id: only.id },
+            data: { position: only.position },
+        });
+        return;
+    }
+
+    const values = updates.map(
+        (item) => Prisma.sql`(${item.id}::uuid, ${item.position}::integer)`,
+    );
+
+    await tx.$executeRaw`
+        UPDATE "BoardColumn" AS c
+        SET "position" = v."position",
+            "updatedAt" = NOW()
+        FROM (VALUES ${Prisma.join(values)}) AS v("id", "position")
+        WHERE c."id" = v."id"
+    `;
 };
 
 // Create a column.
@@ -77,8 +112,7 @@ export const createColumn = async (
     input: CreateColumnInput,
 ) => {
     const createdColumn = await prisma.$transaction(async (tx) => {
-        await requireBoardAccess(tx, userId, workspaceId, boardId, MANAGE_ROLES);
-        await lockActiveBoard(tx, workspaceId, boardId);
+        await lockActiveBoard(tx, userId, workspaceId, boardId, MANAGE_ROLES);
 
         const lastColumn = await tx.boardColumn.aggregate({
             where: { boardId },
@@ -184,8 +218,7 @@ export const updateColumn = async (
     let oldName = "";
 
     const updatedColumn = await prisma.$transaction(async (tx) => {
-        await requireBoardAccess(tx, userId, workspaceId, boardId, MANAGE_ROLES);
-        await lockActiveBoard(tx, workspaceId, boardId);
+        await lockActiveBoard(tx, userId, workspaceId, boardId, MANAGE_ROLES);
 
         const column = await tx.boardColumn.findFirst({
             where: { id: columnId, boardId },
@@ -261,18 +294,7 @@ export const deleteColumn = async (
   userId: string,
 ) => {
   const deletedColumn = await prisma.$transaction(async (tx) => {
-    await requireBoardAccess(tx, userId, workspaceId, boardId, MANAGE_ROLES);
-
-    // All task/column mutations serialize on the parent Board row.
-    const boardRows = await tx.$queryRaw<Array<{ id: string }>>`
-      SELECT "id"
-      FROM "Board"
-      WHERE "id" = ${boardId}::uuid
-        AND "workspaceId" = ${workspaceId}::uuid
-        AND "archivedAt" IS NULL
-      FOR UPDATE
-    `;
-    if (boardRows.length === 0) throw new AppError("Board not found", 404);
+    await lockActiveBoard(tx, userId, workspaceId, boardId, MANAGE_ROLES);
 
     const column = await tx.boardColumn.findFirst({
       where: { id: columnId, boardId },
@@ -310,15 +332,18 @@ export const deleteColumn = async (
         { createdAt: "asc" },
         { id: "asc" },
       ],
-      select: { id: true },
+      select: { id: true, position: true },
     });
 
-    for (const [position, remainingColumn] of remainingColumns.entries()) {
-      await tx.boardColumn.update({
-        where: { id: remainingColumn.id },
-        data: { position },
-      });
-    }
+    const positionUpdates = remainingColumns
+      .map((remainingColumn, position) => ({
+        id: remainingColumn.id,
+        position,
+        changed: remainingColumn.position !== position,
+      }))
+      .filter((item) => item.changed);
+
+    await batchUpdateColumnPositions(tx, positionUpdates);
 
     return deletedColumn;
   });
@@ -341,20 +366,23 @@ export const reorderColumns = async (
     userId: string,
     input: ReorderColumnsInput,
 ) => {
+    let hasChanges = false;
+
     const reorderedColumns = await prisma.$transaction(async (tx) => {
-        await requireBoardAccess(tx, userId, workspaceId, boardId, MANAGE_ROLES);
-        await lockActiveBoard(tx, workspaceId, boardId);
+        await lockActiveBoard(tx, userId, workspaceId, boardId, MANAGE_ROLES);
 
         const existingColumns = await tx.boardColumn.findMany({
             where: { boardId },
-            select: { id: true },
+            select: { id: true, position: true },
         });
-        const existingIds = new Set(existingColumns.map((column) => column.id));
+        const positionById = new Map(
+            existingColumns.map((column) => [column.id, column.position]),
+        );
         const requestedIds = new Set(input.columnIds);
 
         if (
-            existingIds.size !== requestedIds.size ||
-            !input.columnIds.every((id) => existingIds.has(id))
+            positionById.size !== requestedIds.size ||
+            !input.columnIds.every((id) => positionById.has(id))
         ) {
             throw new AppError(
                 "Please provide all column IDs belonging to this board exactly once",
@@ -362,12 +390,16 @@ export const reorderColumns = async (
             );
         }
 
-        for (const [position, columnId] of input.columnIds.entries()) {
-            await tx.boardColumn.update({
-                where: { id: columnId },
-                data: { position },
-            });
-        }
+        const positionUpdates = input.columnIds
+            .map((columnId, position) => ({
+                id: columnId,
+                position,
+                changed: positionById.get(columnId) !== position,
+            }))
+            .filter((item) => item.changed);
+
+        hasChanges = positionUpdates.length > 0;
+        await batchUpdateColumnPositions(tx, positionUpdates);
 
         return tx.boardColumn.findMany({
             where: { boardId },
@@ -383,13 +415,15 @@ export const reorderColumns = async (
         });
     });
 
-    emitBoardEvent("column:reordered", {
-        workspaceId,
-        boardId,
-        actorId: userId,
-        entityId: boardId,
-        metadata: { columnIds: reorderedColumns.map((column) => column.id) },
-    });
+    if (hasChanges) {
+        emitBoardEvent("column:reordered", {
+            workspaceId,
+            boardId,
+            actorId: userId,
+            entityId: boardId,
+            metadata: { columnIds: reorderedColumns.map((column) => column.id) },
+        });
+    }
 
     return reorderedColumns;
 };

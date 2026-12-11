@@ -1,4 +1,5 @@
 import type {
+  NotificationRealtimePayload,
   RealtimeEventPayload,
   ServerToClientEvents,
   TaskFlowSocketServer,
@@ -37,6 +38,9 @@ export const getBoardRoomName = (
 ) => `${getWorkspaceRoomName(workspaceId)}:board:${boardId}`;
 
 export const getUserRoomName = (userId: string) => `user:${userId}`;
+
+export const getSessionRoomName = (sessionId: string) =>
+  `session:${sessionId}`;
 
 const createEventPayload = (
   payload: Omit<RealtimeEventPayload, "occurredAt"> &
@@ -140,5 +144,45 @@ export const removeBoardRoomSubscribers = async (
     // Disconnecting room subscribers is the safe fallback.
     console.error("Failed to revoke archived/deleted board subscriptions:", error);
     io.in(room).disconnectSockets(true);
+  }
+};
+
+export const removeWorkspaceRoomSubscribers = async (
+  workspaceId: string,
+  boardIds: string[],
+) => {
+  if (!io) return;
+  const workspaceRoom = getWorkspaceRoomName(workspaceId);
+  const rooms = [
+    workspaceRoom,
+    ...boardIds.map((boardId) => getBoardRoomName(workspaceId, boardId)),
+  ];
+
+  try {
+    await Promise.all(rooms.map((room) => io!.in(room).socketsLeave(room)));
+  } catch (error) {
+    console.error("Failed to revoke deleted workspace subscriptions:", error);
+    for (const room of rooms) {
+      io.in(room).disconnectSockets(true);
+    }
+  }
+};
+
+export const emitNotificationToUser = (
+  recipientId: string,
+  payload: NotificationRealtimePayload,
+) => {
+  if (!io) return;
+  io.to(getUserRoomName(recipientId)).emit("notification:new", payload);
+};
+
+export const revokeSessionSockets = async (sessionId: string) => {
+  if (!io || !sessionId) return;
+  const sessionRoom = getSessionRoomName(sessionId);
+
+  try {
+    io.in(sessionRoom).disconnectSockets(true);
+  } catch (error) {
+    console.error("Failed to disconnect sockets for logged-out session:", error);
   }
 };

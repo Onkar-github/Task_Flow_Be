@@ -1,6 +1,5 @@
 import type { RequestHandler } from "express";
-import { AppError } from "../../utils/app-error.js";
-import { getRouteParam } from "../../utils/request-helpers.js";
+import { getAuthenticatedUserId, getRouteParam } from "../../utils/request-helpers.js";
 import {
   addWorkspaceMemberSchema,
   createWorkspaceSchema,
@@ -21,18 +20,12 @@ import {
   updateWorkspaceMemberRole,
 } from "./workspace.service.js";
 
-const getAuthenticatedUserId = (userId: string | undefined): string => {
-  if (!userId) throw new AppError("Authentication required", 401);
-  return userId;
-};
-
 export const createWorkspaceController: RequestHandler = async (req, res, next) => {
   try {
-    const validation = createWorkspaceSchema.safeParse(req.body);
-    if (!validation.success) throw new AppError("Validation failed", 400);
+    const input = createWorkspaceSchema.parse(req.body);
 
     const workspace = await createWorkspace(
-      validation.data,
+      input,
       getAuthenticatedUserId(req.session.userId),
     );
 
@@ -81,13 +74,12 @@ export const getWorkspaceByIdController: RequestHandler = async (req, res, next)
 export const updateWorkspaceController: RequestHandler = async (req, res, next) => {
   try {
     const workspaceId = getRouteParam(req.params.workspaceId, "workspace ID");
-    const validation = updateWorkspaceSchema.safeParse(req.body);
-    if (!validation.success) throw new AppError("Validation failed", 400);
+    const input = updateWorkspaceSchema.parse(req.body);
 
     const workspace = await updateWorkspace(
       workspaceId,
       getAuthenticatedUserId(req.session.userId),
-      validation.data,
+      input,
     );
     res.status(200).json({
       success: true,
@@ -115,13 +107,12 @@ export const getWorkspaceMembersController: RequestHandler = async (req, res, ne
 export const addWorkspaceMemberController: RequestHandler = async (req, res, next) => {
   try {
     const workspaceId = getRouteParam(req.params.workspaceId, "workspace ID");
-    const validation = addWorkspaceMemberSchema.safeParse(req.body);
-    if (!validation.success) throw new AppError("Validation failed", 400);
+    const input = addWorkspaceMemberSchema.parse(req.body);
 
     const member = await addWorkspaceMember(
       workspaceId,
       getAuthenticatedUserId(req.session.userId),
-      validation.data,
+      input,
     );
     res.status(201).json({
       success: true,
@@ -137,14 +128,13 @@ export const updateWorkspaceMemberRoleController: RequestHandler = async (req, r
   try {
     const workspaceId = getRouteParam(req.params.workspaceId, "workspace ID");
     const memberId = getRouteParam(req.params.memberId, "member ID");
-    const validation = updateWorkspaceMemberRoleSchema.safeParse(req.body);
-    if (!validation.success) throw new AppError("Validation failed", 400);
+    const input = updateWorkspaceMemberRoleSchema.parse(req.body);
 
     const member = await updateWorkspaceMemberRole(
       workspaceId,
       getAuthenticatedUserId(req.session.userId),
       memberId,
-      validation.data,
+      input,
     );
     res.status(200).json({
       success: true,
@@ -178,13 +168,12 @@ export const removeWorkspaceMemberController: RequestHandler = async (req, res, 
 export const transferWorkspaceOwnershipController: RequestHandler = async (req, res, next) => {
   try {
     const workspaceId = getRouteParam(req.params.workspaceId, "workspace ID");
-    const validation = transferWorkspaceOwnershipSchema.safeParse(req.body);
-    if (!validation.success) throw new AppError("Validation failed", 400);
+    const input = transferWorkspaceOwnershipSchema.parse(req.body);
 
     const result = await transferWorkspaceOwnership(
       workspaceId,
       getAuthenticatedUserId(req.session.userId),
-      validation.data,
+      input,
     );
     res.status(200).json({
       success: true,

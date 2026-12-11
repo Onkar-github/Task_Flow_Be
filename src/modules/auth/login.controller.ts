@@ -1,18 +1,14 @@
 import type { RequestHandler } from "express";
 
-import { AppError } from "../../utils/app-error.js";
+import { generateCsrfToken } from "../../config/session.js";
 import { authenticateUser } from "./auth.service.js";
 import { loginSchema } from "./login.validation.js";
 
 export const login: RequestHandler = async (req, res, next) => {
   try {
-    const validation = loginSchema.safeParse(req.body);
+    const input = loginSchema.parse(req.body);
 
-    if (!validation.success) {
-      throw new AppError("Validation failed", 400);
-    }
-
-    const user = await authenticateUser(validation.data);
+    const user = await authenticateUser(input);
 
     // Regenerate session ID after successful authentication.
     await new Promise<void>((resolve, reject) => {
@@ -26,8 +22,10 @@ export const login: RequestHandler = async (req, res, next) => {
       });
     });
 
-    // Store the authenticated user's ID in the session.
+    // Store the authenticated user's ID and a fresh session-bound CSRF token.
     req.session.userId = user.id;
+    const csrfToken = generateCsrfToken();
+    req.session.csrfToken = csrfToken;
 
     // Ensure the session is persisted before responding.
     await new Promise<void>((resolve, reject) => {
@@ -46,6 +44,7 @@ export const login: RequestHandler = async (req, res, next) => {
       message: "Login successful",
       data: {
         user,
+        csrfToken,
       },
     });
   } catch (error) {

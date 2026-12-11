@@ -2,8 +2,12 @@
 import { prisma } from "../../config/database.js";
 import { AppError } from "../../utils/app-error.js";
 import { handlePrismaError } from "../../utils/prisma-error.js";
-import { requireWorkspaceRole } from "../workspace/workspace.authorization.js";
+import {
+  lockWorkspaceShared,
+  requireWorkspaceRole,
+} from "../workspace/workspace.authorization.js";
 import { createActivity } from "../activity/activity.service.js";
+import { closeBoardNoteConnections } from "../notes/notes.hooks.js";
 import {
   emitBoardAndWorkspaceEvent,
   emitWorkspaceEvent,
@@ -26,6 +30,7 @@ export const createBoard = async (
   input: CreateBoardInput,
 ) => {
   const createdBoard = await prisma.$transaction(async (tx) => {
+    await lockWorkspaceShared(tx, workspaceId);
     await requireWorkspaceRole(tx, userId, workspaceId, MANAGE_ROLES);
 
     try {
@@ -185,6 +190,7 @@ export const updateBoard = async (
   let eventChanges: Record<string, { old: string | null; new: string | null }> = {};
 
   const updatedBoard = await prisma.$transaction(async (tx) => {
+    await lockWorkspaceShared(tx, workspaceId);
     await requireWorkspaceRole(tx, userId, workspaceId, MANAGE_ROLES);
 
     const lockedBoards = await tx.$queryRaw<Array<{
@@ -276,6 +282,7 @@ export const archiveBoard = async (
   userId: string,
 ) => {
   const archivedBoard = await prisma.$transaction(async (tx) => {
+    await lockWorkspaceShared(tx, workspaceId);
     await requireWorkspaceRole(tx, userId, workspaceId, MANAGE_ROLES);
 
     const lockedBoards = await tx.$queryRaw<Array<{
@@ -320,6 +327,7 @@ export const archiveBoard = async (
     metadata: { name: archivedBoard.name },
   });
   await removeBoardRoomSubscribers(workspaceId, boardId);
+  closeBoardNoteConnections(workspaceId, boardId);
 
   return archivedBoard;
 };
@@ -331,6 +339,7 @@ export const restoreBoard = async (
   userId: string,
 ) => {
   const restoredBoard = await prisma.$transaction(async (tx) => {
+    await lockWorkspaceShared(tx, workspaceId);
     await requireWorkspaceRole(tx, userId, workspaceId, MANAGE_ROLES);
 
     const lockedBoards = await tx.$queryRaw<Array<{
@@ -385,6 +394,7 @@ export const deleteBoard = async (
   userId: string,
 ) => {
   const deletedBoard = await prisma.$transaction(async (tx) => {
+    await lockWorkspaceShared(tx, workspaceId);
     await requireWorkspaceRole(tx, userId, workspaceId, ["OWNER"]);
 
     const rows = await tx.$queryRaw<Array<{
@@ -435,6 +445,7 @@ export const deleteBoard = async (
     metadata: { name: deletedBoard.name },
   });
   await removeBoardRoomSubscribers(workspaceId, boardId);
+  closeBoardNoteConnections(workspaceId, boardId);
 
   return deletedBoard;
 };

@@ -1,8 +1,15 @@
 import { prisma } from "../../config/database.js";
 import { AppError } from "../../utils/app-error.js";
-import type { Prisma, TaskPriority } from "../../generated/prisma/client.js";
-import { requireWorkspaceRole } from "../workspace/workspace.authorization.js";
+import { Prisma, type Notification, type TaskPriority } from "../../generated/prisma/client.js";
+import {
+  lockWorkspaceShared,
+  requireWorkspaceRole,
+} from "../workspace/workspace.authorization.js";
 import { createActivity } from "../activity/activity.service.js";
+import {
+  createNotification,
+  emitNotificationsAfterCommit,
+} from "../notification/notification.service.js";
 import { emitBoardEvent } from "../realtime/realtime.service.js";
 import type {
   CreateTaskInput,
@@ -16,10 +23,10 @@ const TASK_WRITE_ROLES = ["OWNER", "ADMIN", "MEMBER"] as const;
 const ASSIGNABLE_ROLES = ["OWNER", "ADMIN", "MEMBER"] as const;
 
 /**
- * All task mutations lock the parent Board row first. This deliberately
- * serializes mutations within one board for the MVP, preventing races with
- * board archive/permanent deletion and with column deletion. We can optimize
- * to per-column locking after measuring contention.
+ * Single-board task mutations lock only the parent Board row (FOR NO KEY UPDATE).
+ * When a mutation also assigns a workspace member, it acquires a shared
+ * Workspace lock first (Workspace -> Board) to serialize against concurrent
+ * membership removal or role demotion.
  */
 const lockAndCheckBoard = async (
   tx: Prisma.TransactionClient,
@@ -31,7 +38,7 @@ const lockAndCheckBoard = async (
     FROM "Board"
     WHERE "id" = ${boardId}::uuid
       AND "workspaceId" = ${workspaceId}::uuid
-    FOR UPDATE
+    FOR NO KEY UPDATE
   `;
 
   const board = rows[0];
@@ -48,12 +55,18 @@ const requireBoardRole = async (
   userId: string,
   allowedRoles: readonly ("OWNER" | "ADMIN" | "MEMBER" | "VIEWER")[],
   lock = false,
+  lockWorkspaceForAssignment = false,
 ) => {
-  await requireWorkspaceRole(tx, userId, workspaceId, allowedRoles);
   if (lock) {
+    if (lockWorkspaceForAssignment) {
+      await lockWorkspaceShared(tx, workspaceId);
+    }
+    await requireWorkspaceRole(tx, userId, workspaceId, allowedRoles);
     await lockAndCheckBoard(tx, workspaceId, boardId);
     return;
   }
+
+  await requireWorkspaceRole(tx, userId, workspaceId, allowedRoles);
 
   const board = await tx.board.findFirst({
     where: { id: boardId, workspaceId, archivedAt: null },
@@ -95,6 +108,36 @@ const ensureColumnBelongsToBoard = async (
   return column;
 };
 
+const batchUpdateTaskPositions = async (
+  tx: Prisma.TransactionClient,
+  updates: Array<{ id: string; position: number }>,
+) => {
+  if (updates.length === 0) {
+    return;
+  }
+
+  if (updates.length === 1) {
+    const only = updates[0]!;
+    await tx.task.update({
+      where: { id: only.id },
+      data: { position: only.position },
+    });
+    return;
+  }
+
+  const values = updates.map(
+    (item) => Prisma.sql`(${item.id}::uuid, ${item.position}::integer)`,
+  );
+
+  await tx.$executeRaw`
+    UPDATE "Task" AS t
+    SET "position" = v."position",
+        "updatedAt" = NOW()
+    FROM (VALUES ${Prisma.join(values)}) AS v("id", "position")
+    WHERE t."id" = v."id"
+  `;
+};
+
 const compactColumnPositions = async (
   tx: Prisma.TransactionClient,
   columnId: string,
@@ -102,12 +145,100 @@ const compactColumnPositions = async (
   const tasks = await tx.task.findMany({
     where: { columnId },
     orderBy: [{ position: "asc" }, { createdAt: "asc" }, { id: "asc" }],
-    select: { id: true },
+    select: { id: true, position: true },
   });
 
-  for (const [position, task] of tasks.entries()) {
-    await tx.task.update({ where: { id: task.id }, data: { position } });
+  const updates = tasks
+    .map((task, position) => ({
+      id: task.id,
+      position,
+      changed: task.position !== position,
+    }))
+    .filter((item) => item.changed);
+
+  await batchUpdateTaskPositions(tx, updates);
+};
+
+const recordTaskAssignment = async (
+  tx: Prisma.TransactionClient,
+  params: {
+    workspaceId: string;
+    boardId: string;
+    taskId: string;
+    taskTitle: string;
+    actorId: string;
+    previousAssigneeId: string | null;
+    newAssigneeId: string | null;
+  },
+) => {
+  const {
+    workspaceId,
+    boardId,
+    taskId,
+    taskTitle,
+    actorId,
+    previousAssigneeId,
+    newAssigneeId,
+  } = params;
+
+  if (previousAssigneeId === newAssigneeId) {
+    return [] as Notification[];
   }
+
+  const createdNotifications: Notification[] = [];
+  const isUnassigned = newAssigneeId === null;
+  const assignmentActivity = await createActivity(tx, {
+    workspaceId,
+    boardId,
+    actorId,
+    action: isUnassigned ? "TASK_UNASSIGNED" : "TASK_ASSIGNED",
+    entityType: "TASK",
+    entityId: taskId,
+    metadata: {
+      previousAssigneeId,
+      newAssigneeId,
+    },
+  });
+
+  // Notify the newly assigned user. Do not notify the actor when they
+  // assign the task to themselves.
+  if (newAssigneeId !== null && newAssigneeId !== actorId) {
+    const notification = await createNotification(tx, {
+      workspaceId,
+      recipientId: newAssigneeId,
+      actorId,
+      activityLogId: assignmentActivity.id,
+      type: "TASK_ASSIGNED",
+      title: "You've been assigned a task",
+      message: `You were assigned to "${taskTitle}".`,
+      entityType: "TASK",
+      entityId: taskId,
+    });
+    createdNotifications.push(notification);
+  }
+
+  // Notify the previous assignee when explicitly unassigned. Do not
+  // notify the actor if they are removing themselves from the task.
+  if (
+    isUnassigned &&
+    previousAssigneeId !== null &&
+    previousAssigneeId !== actorId
+  ) {
+    const notification = await createNotification(tx, {
+      workspaceId,
+      recipientId: previousAssigneeId,
+      actorId,
+      activityLogId: assignmentActivity.id,
+      type: "TASK_UNASSIGNED",
+      title: "You've been unassigned from a task",
+      message: `You are no longer assigned to "${taskTitle}".`,
+      entityType: "TASK",
+      entityId: taskId,
+    });
+    createdNotifications.push(notification);
+  }
+
+  return createdNotifications;
 };
 
 const taskInclude = {
@@ -122,8 +253,16 @@ export const createTask = async (
   userId: string,
   input: CreateTaskInput,
 ) => {
-  const createdTaskId = await prisma.$transaction(async (tx) => {
-    await requireBoardRole(tx, workspaceId, boardId, userId, TASK_WRITE_ROLES, true);
+  const { createdTaskId, pendingNotifications } = await prisma.$transaction(async (tx) => {
+    await requireBoardRole(
+      tx,
+      workspaceId,
+      boardId,
+      userId,
+      TASK_WRITE_ROLES,
+      true,
+      Boolean(input.assigneeId),
+    );
     await ensureColumnBelongsToBoard(tx, boardId, input.columnId);
 
     if (input.assigneeId) {
@@ -162,10 +301,23 @@ export const createTask = async (
         title: input.title,
         priority: input.priority ?? "MEDIUM",
         columnId: input.columnId,
+        ...(input.assigneeId ? { assigneeId: input.assigneeId } : {}),
       },
     });
 
-    return createdTask.id;
+    const pendingNotifications = input.assigneeId
+      ? await recordTaskAssignment(tx, {
+          workspaceId,
+          boardId,
+          taskId: createdTask.id,
+          taskTitle: input.title,
+          actorId: userId,
+          previousAssigneeId: null,
+          newAssigneeId: input.assigneeId,
+        })
+      : [];
+
+    return { createdTaskId: createdTask.id, pendingNotifications };
   });
 
   // Emit immediately after commit. The event contains identifiers/metadata;
@@ -181,6 +333,7 @@ export const createTask = async (
       priority: input.priority ?? "MEDIUM",
     },
   });
+  emitNotificationsAfterCommit(pendingNotifications);
 
   // Load relations outside the transaction to preserve the existing pg adapter
   // workaround for relation loading on interactive transaction connections.
@@ -247,8 +400,16 @@ export const updateTask = async (
 ) => {
   let eventMetadata: Record<string, unknown> = {};
 
-  const updatedTaskId = await prisma.$transaction(async (tx) => {
-    await requireBoardRole(tx, workspaceId, boardId, userId, TASK_WRITE_ROLES, true);
+  const { updatedTaskId, pendingNotifications } = await prisma.$transaction(async (tx) => {
+    await requireBoardRole(
+      tx,
+      workspaceId,
+      boardId,
+      userId,
+      TASK_WRITE_ROLES,
+      true,
+      Boolean(input.assigneeId),
+    );
 
     const existingTask = await tx.task.findFirst({
       where: { id: taskId, boardId },
@@ -319,24 +480,19 @@ export const updateTask = async (
       });
     }
 
-    if (
+    const pendingNotifications =
       input.assigneeId !== undefined &&
       input.assigneeId !== existingTask.assigneeId
-    ) {
-      const isUnassigned = input.assigneeId === null;
-      await createActivity(tx, {
-        workspaceId,
-        boardId,
-        actorId: userId,
-        action: isUnassigned ? "TASK_UNASSIGNED" : "TASK_ASSIGNED",
-        entityType: "TASK",
-        entityId: taskId,
-        metadata: {
-          previousAssigneeId: existingTask.assigneeId,
-          newAssigneeId: input.assigneeId,
-        },
-      });
-    }
+        ? await recordTaskAssignment(tx, {
+            workspaceId,
+            boardId,
+            taskId,
+            taskTitle: input.title ?? existingTask.title,
+            actorId: userId,
+            previousAssigneeId: existingTask.assigneeId,
+            newAssigneeId: input.assigneeId,
+          })
+        : [];
 
     eventMetadata = {
       changedFields: Object.keys(changes),
@@ -352,7 +508,7 @@ export const updateTask = async (
         : {}),
     };
 
-    return updatedTask.id;
+    return { updatedTaskId: updatedTask.id, pendingNotifications };
   });
 
   emitBoardEvent("task:updated", {
@@ -362,6 +518,7 @@ export const updateTask = async (
     entityId: updatedTaskId,
     metadata: eventMetadata,
   });
+  emitNotificationsAfterCommit(pendingNotifications);
 
   const task = await prisma.task.findUnique({
     where: { id: updatedTaskId },
@@ -427,6 +584,7 @@ export const moveTask = async (
   input: MoveTaskInput,
 ) => {
   let moveMetadata: Record<string, unknown> = {};
+  let hasChanged = false;
 
   const movedTaskId = await prisma.$transaction(async (tx) => {
     await requireBoardRole(tx, workspaceId, boardId, userId, TASK_WRITE_ROLES, true);
@@ -441,7 +599,7 @@ export const moveTask = async (
     const sourceTasks = await tx.task.findMany({
       where: { columnId: task.columnId, id: { not: taskId } },
       orderBy: [{ position: "asc" }, { createdAt: "asc" }, { id: "asc" }],
-      select: { id: true },
+      select: { id: true, position: true },
     });
 
     const sameColumn = task.columnId === input.targetColumnId;
@@ -450,7 +608,7 @@ export const moveTask = async (
       : await tx.task.findMany({
         where: { columnId: input.targetColumnId },
         orderBy: [{ position: "asc" }, { createdAt: "asc" }, { id: "asc" }],
-        select: { id: true },
+        select: { id: true, position: true },
       });
 
     if (input.position > targetTasks.length) {
@@ -461,26 +619,36 @@ export const moveTask = async (
     }
 
     const reorderedTarget = [...targetTasks];
-    reorderedTarget.splice(input.position, 0, { id: taskId });
+    reorderedTarget.splice(input.position, 0, {
+      id: taskId,
+      position: task.position,
+    });
 
     if (!sameColumn) {
+      hasChanged = true;
       await tx.task.update({
         where: { id: taskId },
-        data: { columnId: input.targetColumnId },
+        data: { columnId: input.targetColumnId, position: input.position },
       });
-      for (const [position, item] of sourceTasks.entries()) {
-        await tx.task.update({ where: { id: item.id }, data: { position } });
-      }
-    }
 
-    for (const [position, item] of reorderedTarget.entries()) {
-      await tx.task.update({
-        where: { id: item.id },
-        data: { position },
-      });
-    }
+      const sourceUpdates = sourceTasks
+        .map((item, position) => ({
+          id: item.id,
+          position,
+          changed: item.position !== position,
+        }))
+        .filter((item) => item.changed);
 
-    if (!sameColumn) {
+      const targetUpdates = reorderedTarget
+        .map((item, position) => ({
+          id: item.id,
+          position,
+          changed: item.id !== taskId && item.position !== position,
+        }))
+        .filter((item) => item.changed);
+
+      await batchUpdateTaskPositions(tx, [...sourceUpdates, ...targetUpdates]);
+
       await createActivity(tx, {
         workspaceId,
         boardId,
@@ -494,6 +662,17 @@ export const moveTask = async (
           newPosition: input.position,
         },
       });
+    } else {
+      const updates = reorderedTarget
+        .map((item, position) => ({
+          id: item.id,
+          position,
+          changed: item.position !== position,
+        }))
+        .filter((item) => item.changed);
+
+      hasChanged = updates.length > 0;
+      await batchUpdateTaskPositions(tx, updates);
     }
 
     moveMetadata = {
@@ -506,13 +685,15 @@ export const moveTask = async (
     return taskId;
   });
 
-  emitBoardEvent("task:moved", {
-    workspaceId,
-    boardId,
-    actorId: userId,
-    entityId: movedTaskId,
-    metadata: moveMetadata,
-  });
+  if (hasChanged) {
+    emitBoardEvent("task:moved", {
+      workspaceId,
+      boardId,
+      actorId: userId,
+      entityId: movedTaskId,
+      metadata: moveMetadata,
+    });
+  }
 
   const task = await prisma.task.findUnique({
     where: { id: movedTaskId },
@@ -529,20 +710,24 @@ export const reorderTasks = async (
   userId: string,
   input: ReorderTasksInput,
 ) => {
+  let hasChanges = false;
+
   const reorderedTaskIds = await prisma.$transaction(async (tx) => {
     await requireBoardRole(tx, workspaceId, boardId, userId, TASK_WRITE_ROLES, true);
     await ensureColumnBelongsToBoard(tx, boardId, columnId);
 
     const existingTasks = await tx.task.findMany({
       where: { boardId, columnId },
-      select: { id: true },
+      select: { id: true, position: true },
     });
-    const existingIds = new Set(existingTasks.map((task) => task.id));
+    const positionById = new Map(
+      existingTasks.map((task) => [task.id, task.position]),
+    );
     const requestedIds = new Set(input.taskIds);
 
     if (
-      existingIds.size !== requestedIds.size ||
-      !input.taskIds.every((id) => existingIds.has(id))
+      positionById.size !== requestedIds.size ||
+      !input.taskIds.every((id) => positionById.has(id))
     ) {
       throw new AppError(
         "Please provide all task IDs belonging to this column exactly once",
@@ -550,22 +735,31 @@ export const reorderTasks = async (
       );
     }
 
-    for (const [position, id] of input.taskIds.entries()) {
-      await tx.task.update({ where: { id }, data: { position } });
-    }
+    const updates = input.taskIds
+      .map((id, position) => ({
+        id,
+        position,
+        changed: positionById.get(id) !== position,
+      }))
+      .filter((item) => item.changed);
+
+    hasChanges = updates.length > 0;
+    await batchUpdateTaskPositions(tx, updates);
 
     return input.taskIds;
   });
 
   if (reorderedTaskIds.length === 0) return [];
 
-  emitBoardEvent("task:reordered", {
-    workspaceId,
-    boardId,
-    actorId: userId,
-    entityId: columnId,
-    metadata: { columnId, taskIds: reorderedTaskIds },
-  });
+  if (hasChanges) {
+    emitBoardEvent("task:reordered", {
+      workspaceId,
+      boardId,
+      actorId: userId,
+      entityId: columnId,
+      metadata: { columnId, taskIds: reorderedTaskIds },
+    });
+  }
 
   const tasks = await prisma.task.findMany({
     where: {

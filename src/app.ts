@@ -12,11 +12,23 @@ import columnRouter from "./modules/column/column.routes.js";
 import taskRouter from "./modules/task/task.routes.js";
 import activityRouter from "./modules/activity/activity.routes.js";
 import notificationRouter from "./modules/notification/notification.routes.js";
+import notesRouter from "./modules/notes/notes.routes.js";
+import { env } from "./config/env.js";
+import {
+  corsMiddleware,
+  csrfProtectionMiddleware,
+  helmetMiddleware,
+} from "./middleware/security.js";
 import { AppError } from "./utils/app-error.js";
 import { sessionMiddleware } from "./config/session.js";
 import { ZodError } from "zod";
 
 const app = express();
+
+app.set("trust proxy", env.TRUST_PROXY_VALUE);
+
+app.use(helmetMiddleware);
+app.use(corsMiddleware);
 
 // Parse incoming JSON requests.
 app.use(express.json({ limit: "1mb" }));
@@ -24,8 +36,11 @@ app.use(express.json({ limit: "1mb" }));
 // Parse URL-encoded requests.
 app.use(express.urlencoded({ extended: true }));
 
-// Session middleware must run before routes.
+// Session middleware must run before CSRF validation and routes.
 app.use(sessionMiddleware);
+
+// Enforce Origin/Referer checks and session-bound CSRF token validation.
+app.use(csrfProtectionMiddleware);
 
 // Health check route.
 app.use("/api/v1/health", healthRouter);
@@ -37,6 +52,7 @@ app.use("/api/v1", columnRouter);
 app.use("/api/v1", taskRouter);
 app.use("/api/v1", activityRouter);
 app.use("/api/v1", notificationRouter);
+app.use("/api/v1", notesRouter);
 
 // Handle unknown routes.
 const notFoundHandler: RequestHandler = (req, res) => {

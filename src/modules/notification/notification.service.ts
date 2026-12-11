@@ -1,10 +1,12 @@
 import type {
   ActivityEntityType,
+  Notification,
   NotificationType,
   Prisma,
 } from "../../generated/prisma/client.js";
 import { prisma } from "../../config/database.js";
 import { AppError } from "../../utils/app-error.js";
+import { emitNotificationToUser } from "../realtime/realtime.service.js";
 import type { NotificationListQuery } from "./notification.validation.js";
 
 type CreateNotificationInput = {
@@ -41,6 +43,28 @@ export const createNotification = async (
       entityId: data.entityId ?? null,
     },
   });
+};
+
+export const emitNotificationsAfterCommit = (
+  notifications: readonly Notification[],
+) => {
+  for (const notification of notifications) {
+    emitNotificationToUser(notification.recipientId, {
+      id: notification.id,
+      workspaceId: notification.workspaceId,
+      recipientId: notification.recipientId,
+      actorId: notification.actorId,
+      activityLogId: notification.activityLogId,
+      type: notification.type,
+      title: notification.title,
+      message: notification.message,
+      entityType: notification.entityType,
+      entityId: notification.entityId,
+      isRead: notification.isRead,
+      readAt: notification.readAt ? notification.readAt.toISOString() : null,
+      createdAt: notification.createdAt.toISOString(),
+    });
+  }
 };
 
 type NotificationCursor = {

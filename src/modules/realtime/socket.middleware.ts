@@ -4,6 +4,7 @@ import type { TaskFlowSocket } from "./socket.types.js";
 
 type SessionAwareRequest = IncomingMessage & {
   session?: Session & Partial<SessionData>;
+  sessionID?: string;
 };
 
 /**
@@ -16,12 +17,14 @@ export const authenticateSocket = (
 ) => {
   const request = socket.request as SessionAwareRequest;
   const userId = request.session?.userId;
+  const sessionId = request.sessionID;
 
-  if (!userId) {
+  if (!userId || !sessionId) {
     next(new Error("Authentication required"));
     return;
   }
 
   socket.data.userId = userId;
+  socket.data.sessionId = sessionId;
   next();
 };

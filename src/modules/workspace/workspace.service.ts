@@ -1,9 +1,21 @@
-import { Prisma } from "../../generated/prisma/client.js";
+import { Prisma, type Notification } from "../../generated/prisma/client.js";
 import { prisma } from "../../config/database.js";
 import { AppError } from "../../utils/app-error.js";
 import { createActivity } from "../activity/activity.service.js";
-import { createNotification } from "../notification/notification.service.js";
-import { removeUserFromWorkspaceRooms } from "../realtime/realtime.service.js";
+import {
+  createNotification,
+  emitNotificationsAfterCommit,
+} from "../notification/notification.service.js";
+import {
+  closeBoardNoteConnections,
+  revokeUserNoteConnections,
+  syncUserNoteConnectionAccess,
+} from "../notes/notes.hooks.js";
+import {
+  emitBoardEvent,
+  removeUserFromWorkspaceRooms,
+  removeWorkspaceRoomSubscribers,
+} from "../realtime/realtime.service.js";
 import type {
   AddWorkspaceMemberInput,
   CreateWorkspaceInput,
@@ -49,6 +61,99 @@ const MEMBER_SELECT = {
     },
   },
 } satisfies Prisma.WorkspaceMemberSelect;
+
+const unassignUserWorkspaceTasks = async (
+  tx: Prisma.TransactionClient,
+  params: {
+    workspaceId: string;
+    targetUserId: string;
+    actorId: string;
+    reason: "MEMBER_REMOVED" | "ROLE_DEMOTED_TO_VIEWER";
+  },
+) => {
+  const assignedTasks = await tx.task.findMany({
+    where: {
+      assigneeId: params.targetUserId,
+      board: { workspaceId: params.workspaceId },
+    },
+    select: {
+      id: true,
+      title: true,
+      boardId: true,
+    },
+  });
+
+  if (assignedTasks.length === 0) {
+    return {
+      unassignedTasks: [] as Array<{ id: string; title: string; boardId: string }>,
+      notifications: [] as Notification[],
+    };
+  }
+
+  // Lock affected boards in deterministic UUID order (after lockWorkspace)
+  // to avoid deadlocks when unassigning across multiple boards.
+  const sortedBoardIds = [...new Set(assignedTasks.map((task) => task.boardId))].sort();
+  await tx.$queryRaw<Array<{ id: string }>>`
+    SELECT "id"
+    FROM "Board"
+    WHERE "id" IN (${Prisma.join(sortedBoardIds.map((id) => Prisma.sql`${id}::uuid`))})
+    ORDER BY "id" ASC
+    FOR NO KEY UPDATE
+  `;
+
+  await tx.task.updateMany({
+    where: {
+      id: { in: assignedTasks.map((task) => task.id) },
+    },
+    data: { assigneeId: null },
+  });
+
+  const activities = await tx.activityLog.createManyAndReturn({
+    data: assignedTasks.map((task) => ({
+      workspaceId: params.workspaceId,
+      boardId: task.boardId,
+      actorId: params.actorId,
+      action: "TASK_UNASSIGNED",
+      entityType: "TASK",
+      entityId: task.id,
+      metadata: {
+        previousAssigneeId: params.targetUserId,
+        newAssigneeId: null,
+        reason: params.reason,
+      },
+    })),
+    select: {
+      id: true,
+      entityId: true,
+    },
+  });
+
+  let notifications: Notification[] = [];
+  if (params.targetUserId !== params.actorId && activities.length > 0) {
+    const activityIdByTaskId = new Map(
+      activities.map((activity) => [activity.entityId, activity.id]),
+    );
+
+    notifications = await tx.notification.createManyAndReturn({
+      data: assignedTasks.map((task) => ({
+        workspaceId: params.workspaceId,
+        recipientId: params.targetUserId,
+        actorId: params.actorId,
+        activityLogId: activityIdByTaskId.get(task.id) ?? null,
+        type: "TASK_UNASSIGNED",
+        title: "You've been unassigned from a task",
+        message:
+          params.reason === "MEMBER_REMOVED"
+            ? `You were unassigned from "${task.title}" after being removed from the workspace.`
+            : `You were unassigned from "${task.title}" because your role changed to VIEWER.`,
+        entityType: "TASK",
+        entityId: task.id,
+      })),
+    });
+  }
+
+  return { unassignedTasks: assignedTasks, notifications };
+};
 
 export const createWorkspace = async (
   input: CreateWorkspaceInput,
@@ -310,7 +415,7 @@ export const updateWorkspaceMemberRole = async (
   memberId: string,
   input: UpdateWorkspaceMemberRoleInput,
 ) => {
-  return prisma.$transaction(async (tx) => {
+  const { updated, unassignedTasks, notifications } = await prisma.$transaction(async (tx) => {
     await lockWorkspace(tx, workspaceId);
     const requester = await requireWorkspaceRole(
       tx, requesterId, workspaceId, ["OWNER", "ADMIN"],
@@ -335,10 +440,15 @@ export const updateWorkspaceMemberRole = async (
     }
 
     if (target.role === input.role) {
-      return tx.workspaceMember.findUniqueOrThrow({
+      const existingMember = await tx.workspaceMember.findUniqueOrThrow({
         where: { id: memberId },
         select: MEMBER_SELECT,
       });
+      return {
+        updated: existingMember,
+        unassignedTasks: [] as Array<{ id: string; title: string; boardId: string }>,
+        notifications: [] as Notification[],
+      };
     }
 
     const updated = await tx.workspaceMember.update({
@@ -362,8 +472,9 @@ export const updateWorkspaceMemberRole = async (
       },
     });
 
+    const createdNotifications: Notification[] = [];
     if (target.userId !== requesterId) {
-      await createNotification(tx, {
+      const roleNotification = await createNotification(tx, {
         workspaceId,
         recipientId: target.userId,
         actorId: requesterId,
@@ -374,10 +485,45 @@ export const updateWorkspaceMemberRole = async (
         entityType: "MEMBER",
         entityId: target.id,
       });
+      createdNotifications.push(roleNotification);
     }
 
-    return updated;
+    const unassignResult =
+      input.role === "VIEWER"
+        ? await unassignUserWorkspaceTasks(tx, {
+            workspaceId,
+            targetUserId: target.userId,
+            actorId: requesterId,
+            reason: "ROLE_DEMOTED_TO_VIEWER",
+          })
+        : { unassignedTasks: [], notifications: [] };
+
+    return {
+      updated,
+      unassignedTasks: unassignResult.unassignedTasks,
+      notifications: [...createdNotifications, ...unassignResult.notifications],
+    };
   });
+
+  syncUserNoteConnectionAccess(updated.user.id, workspaceId, updated.role);
+
+  for (const task of unassignedTasks) {
+    emitBoardEvent("task:updated", {
+      workspaceId,
+      boardId: task.boardId,
+      actorId: requesterId,
+      entityId: task.id,
+      metadata: {
+        changedFields: [],
+        assignmentChanged: true,
+        previousAssigneeId: updated.user.id,
+        newAssigneeId: null,
+      },
+    });
+  }
+  emitNotificationsAfterCommit(notifications);
+
+  return updated;
 };
 
 export const removeWorkspaceMember = async (
@@ -385,7 +531,7 @@ export const removeWorkspaceMember = async (
   requesterId: string,
   memberId: string,
 ) => {
-  const result = await prisma.$transaction(async (tx) => {
+  const { result, unassignedTasks, notifications } = await prisma.$transaction(async (tx) => {
     await lockWorkspace(tx, workspaceId);
     const requester = await requireWorkspaceRole(
       tx, requesterId, workspaceId, ["OWNER", "ADMIN"],
@@ -411,6 +557,13 @@ export const removeWorkspaceMember = async (
       throw new AppError("Admins cannot remove other Admins", 403);
     }
 
+    const unassignResult = await unassignUserWorkspaceTasks(tx, {
+      workspaceId,
+      targetUserId: target.userId,
+      actorId: requesterId,
+      reason: "MEMBER_REMOVED",
+    });
+
     await createActivity(tx, {
       workspaceId,
       actorId: requesterId,
@@ -426,12 +579,33 @@ export const removeWorkspaceMember = async (
     });
 
     await tx.workspaceMember.delete({ where: { id: target.id } });
-    return { removedMember: target };
+    return {
+      result: { removedMember: target },
+      unassignedTasks: unassignResult.unassignedTasks,
+      notifications: unassignResult.notifications,
+    };
   });
 
   // Revoke all existing real-time subscriptions only after membership removal
   // has committed. If the transaction rolls back, sockets remain untouched.
   await removeUserFromWorkspaceRooms(result.removedMember.userId, workspaceId);
+  revokeUserNoteConnections(result.removedMember.userId, workspaceId);
+
+  for (const task of unassignedTasks) {
+    emitBoardEvent("task:updated", {
+      workspaceId,
+      boardId: task.boardId,
+      actorId: requesterId,
+      entityId: task.id,
+      metadata: {
+        changedFields: [],
+        assignmentChanged: true,
+        previousAssigneeId: result.removedMember.userId,
+        newAssigneeId: null,
+      },
+    });
+  }
+  emitNotificationsAfterCommit(notifications);
 
   return result;
 };
@@ -442,7 +616,7 @@ export const transferWorkspaceOwnership = async (
   requesterId: string,
   input: TransferWorkspaceOwnershipInput,
 ) => {
-  return prisma.$transaction(async (tx) => {
+  const { result, notifications } = await prisma.$transaction(async (tx) => {
     await lockWorkspace(tx, workspaceId);
     await requireWorkspaceRole(tx, requesterId, workspaceId, ["OWNER"]);
 
@@ -507,7 +681,7 @@ export const transferWorkspaceOwnership = async (
       },
     });
 
-    await createNotification(tx, {
+    const ownershipNotification = await createNotification(tx, {
       workspaceId,
       recipientId: nextOwner.userId,
       actorId: requesterId,
@@ -519,15 +693,24 @@ export const transferWorkspaceOwnership = async (
       entityId: newOwner.id,
     });
 
-    return { previousOwner, newOwner };
+    return {
+      result: { previousOwner, newOwner },
+      notifications: [ownershipNotification],
+    };
   });
+
+  syncUserNoteConnectionAccess(requesterId, workspaceId, "ADMIN");
+  syncUserNoteConnectionAccess(result.newOwner.user.id, workspaceId, "OWNER");
+  emitNotificationsAfterCommit(notifications);
+
+  return result;
 };
 
 export const deleteWorkspace = async (
   workspaceId: string,
   requesterId: string,
 ) => {
-  return prisma.$transaction(async (tx) => {
+  const { result, boardIds } = await prisma.$transaction(async (tx) => {
     await lockWorkspace(tx, workspaceId);
     await requireWorkspaceRole(tx, requesterId, workspaceId, ["OWNER"]);
 
@@ -535,10 +718,17 @@ export const deleteWorkspace = async (
       where: { id: workspaceId },
       select: { id: true, name: true },
     });
-    const boardIds = (await tx.board.findMany({
-      where: { workspaceId },
-      select: { id: true },
-    })).map((board) => board.id);
+
+    // Lock all boards in deterministic UUID order (Workspace -> Board)
+    // before cascading deletions to avoid lock-order inversions.
+    const boardRows = await tx.$queryRaw<Array<{ id: string }>>`
+      SELECT "id"
+      FROM "Board"
+      WHERE "workspaceId" = ${workspaceId}::uuid
+      ORDER BY "id" ASC
+      FOR UPDATE
+    `;
+    const boardIds = boardRows.map((board) => board.id);
 
     let deletedTasks = 0;
     let deletedColumns = 0;
@@ -563,12 +753,22 @@ export const deleteWorkspace = async (
     await tx.workspace.delete({ where: { id: workspaceId } });
 
     return {
-      deleted: true,
-      workspace,
-      deletedMembers,
-      deletedBoards,
-      deletedColumns,
-      deletedTasks,
+      boardIds,
+      result: {
+        deleted: true,
+        workspace,
+        deletedMembers,
+        deletedBoards,
+        deletedColumns,
+        deletedTasks,
+      },
     };
   });
+
+  for (const boardId of boardIds) {
+    closeBoardNoteConnections(workspaceId, boardId);
+  }
+  await removeWorkspaceRoomSubscribers(workspaceId, boardIds);
+
+  return result;
 };

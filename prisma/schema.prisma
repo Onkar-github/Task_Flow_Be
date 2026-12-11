@@ -98,6 +98,7 @@ model Workspace {
 
   members       WorkspaceMember[]
   boards        Board[]
+  boardNotes    BoardNote[]
   activityLogs  ActivityLog[]
   notifications Notification[]
 }
@@ -134,6 +135,7 @@ model Board {
   createdBy User          @relation("BoardCreator", fields: [createdById], references: [id], onDelete: Restrict)
   columns   BoardColumn[]
   tasks     Task[]
+  note      BoardNote?
 
   @@index([workspaceId, archivedAt])
   @@index([createdById])
@@ -234,4 +236,18 @@ model Notification {
 
   @@index([recipientId, isRead, createdAt, id])
   @@index([activityLogId])
+}
+
+model BoardNote {
+  id            String   @id @default(uuid()) @db.Uuid
+  workspaceId   String   @db.Uuid
+  boardId       String   @unique @db.Uuid
+  documentState Bytes?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  board     Board     @relation(fields: [boardId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId])
 }

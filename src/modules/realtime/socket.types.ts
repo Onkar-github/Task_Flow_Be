@@ -22,6 +22,22 @@ export interface RealtimeEventPayload {
   metadata?: Record<string, unknown>;
 }
 
+export interface NotificationRealtimePayload {
+  id: string;
+  workspaceId: string;
+  recipientId: string;
+  actorId: string | null;
+  activityLogId: string | null;
+  type: string;
+  title: string;
+  message: string;
+  entityType: string | null;
+  entityId: string | null;
+  isRead: boolean;
+  readAt: string | null;
+  createdAt: string;
+}
+
 export interface ClientToServerEvents {
   "workspace:join": (
     payload: unknown,
@@ -56,6 +72,7 @@ export interface ServerToClientEvents {
   "task:deleted": (payload: RealtimeEventPayload) => void;
   "task:moved": (payload: RealtimeEventPayload) => void;
   "task:reordered": (payload: RealtimeEventPayload) => void;
+  "notification:new": (payload: NotificationRealtimePayload) => void;
   "board:subscription-error": (payload: {
     event: "workspace:join" | "workspace:leave" | "board:join" | "board:leave";
     message: string;
@@ -66,6 +83,7 @@ export interface InterServerEvents {}
 
 export interface SocketData {
   userId: string;
+  sessionId: string;
 }
 
 export type TaskFlowSocket = Socket<

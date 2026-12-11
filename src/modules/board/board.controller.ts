@@ -1,7 +1,6 @@
 
 import type { RequestHandler } from "express";
-import { getRouteParam } from "../../utils/request-helpers.js";
-import { AppError } from "../../utils/app-error.js";
+import { getAuthenticatedUserId, getRouteParam } from "../../utils/request-helpers.js";
 
 import {
   createBoardSchema,
@@ -22,27 +21,19 @@ import {
 export const createBoardController: RequestHandler =
   async (req, res, next) => {
     try {
-      const userId = req.session.userId;
-
-      if (!userId) {
-        throw new AppError("Authentication required", 401);
-      }
+      const userId = getAuthenticatedUserId(req.session.userId);
 
       const workspaceId = getRouteParam(
         req.params.workspaceId,
         "workspace ID",
       );
 
-      const validation = createBoardSchema.safeParse(req.body);
-
-      if (!validation.success) {
-        throw new AppError("Validation failed", 400);
-      }
+      const input = createBoardSchema.parse(req.body);
 
       const board = await createBoard(
         workspaceId,
         userId,
-        validation.data,
+        input,
       );
 
       res.status(201).json({
@@ -59,11 +50,7 @@ export const createBoardController: RequestHandler =
 export const getWorkspaceBoardsController: RequestHandler =
   async (req, res, next) => {
     try {
-      const userId = req.session.userId;
-
-      if (!userId) {
-        throw new AppError("Authentication required", 401);
-      }
+      const userId = getAuthenticatedUserId(req.session.userId);
 
       const workspaceId = getRouteParam(
         req.params.workspaceId,
@@ -88,11 +75,7 @@ export const getWorkspaceBoardsController: RequestHandler =
 export const getBoardByIdController: RequestHandler =
   async (req, res, next) => {
     try {
-      const userId = req.session.userId;
-
-      if (!userId) {
-        throw new AppError("Authentication required", 401);
-      }
+      const userId = getAuthenticatedUserId(req.session.userId);
 
       const workspaceId = getRouteParam(
         req.params.workspaceId,
@@ -123,11 +106,7 @@ export const getBoardByIdController: RequestHandler =
 export const updateBoardController: RequestHandler =
   async (req, res, next) => {
     try {
-      const userId = getRouteParam(req.session.userId, "user ID");
-
-      if (!userId) {
-        throw new AppError("Authentication required", 401);
-      }
+      const userId = getAuthenticatedUserId(req.session.userId);
 
       const workspaceId = getRouteParam(
         req.params.workspaceId,
@@ -139,17 +118,13 @@ export const updateBoardController: RequestHandler =
         "board ID",
       );
 
-      const validation = updateBoardSchema.safeParse(req.body);
-
-      if (!validation.success) {
-        throw new AppError("Validation failed", 400);
-      }
+      const input = updateBoardSchema.parse(req.body);
 
       const board = await updateBoard(
         workspaceId,
         boardId,
         userId,
-        validation.data,
+        input,
       );
 
       res.status(200).json({
@@ -166,11 +141,7 @@ export const updateBoardController: RequestHandler =
 export const archiveBoardController: RequestHandler =
   async (req, res, next) => {
     try {
-      const userId = req.session.userId;
-
-      if (!userId) {
-        throw new AppError("Authentication required", 401);
-      }
+      const userId = getAuthenticatedUserId(req.session.userId);
 
       const workspaceId = getRouteParam(
         req.params.workspaceId,
@@ -202,11 +173,7 @@ export const archiveBoardController: RequestHandler =
 export const restoreBoardController: RequestHandler =
   async (req, res, next) => {
     try {
-      const userId = req.session.userId;
-
-      if (!userId) {
-        throw new AppError("Authentication required", 401);
-      }
+      const userId = getAuthenticatedUserId(req.session.userId);
 
       const workspaceId = getRouteParam(
         req.params.workspaceId,
@@ -238,11 +205,7 @@ export const restoreBoardController: RequestHandler =
 export const deleteBoardController: RequestHandler =
   async (req, res, next) => {
     try {
-      const userId = req.session.userId;
-
-      if (!userId) {
-        throw new AppError("Authentication required", 401);
-      }
+      const userId = getAuthenticatedUserId(req.session.userId);
 
       const workspaceId = getRouteParam(
         req.params.workspaceId,

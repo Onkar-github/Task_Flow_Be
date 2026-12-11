@@ -3,6 +3,8 @@ import type { NextFunction, Request, Response } from "express";
 import { Server } from "socket.io";
 
 import { sessionMiddleware } from "./session.js";
+import { isAllowedOrigin } from "../middleware/security.js";
+import { AppError } from "../utils/app-error.js";
 import { authenticateSocket } from "../modules/realtime/socket.middleware.js";
 import { registerBoardRoomHandlers } from "../modules/realtime/socket.rooms.js";
 import { setRealtimeServer } from "../modules/realtime/realtime.service.js";
@@ -12,8 +14,17 @@ export const initializeSocket = (
   httpServer: import("node:http").Server,
 ) => {
   const io: TaskFlowSocketServer = new Server(httpServer, {
-    // Configure the exact frontend origin when the frontend is introduced.
-    // Do not use a wildcard origin with credentialed session authentication.
+    cors: {
+      origin: (origin, callback) => {
+        if (!origin || isAllowedOrigin(origin)) {
+          callback(null, true);
+          return;
+        }
+        callback(new AppError("Origin not allowed by CORS", 403));
+      },
+      credentials: true,
+      methods: ["GET", "POST"],
+    },
   });
 
   // Reuse the same PostgreSQL-backed session middleware as Express routes.
