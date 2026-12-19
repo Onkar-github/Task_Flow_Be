@@ -1,3 +1,4 @@
+import { watcherNotifications } from "../task/watcher-notifications.js";
 import { Prisma, type Notification } from "../../generated/prisma/client.js";
 import { prisma } from "../../config/database.js";
 import { AppError } from "../../utils/app-error.js";
@@ -108,6 +109,12 @@ const unassignUserWorkspaceTasks = async (
     data: { assigneeId: null },
   });
 
+  const names = await tx.user.findMany({
+    where: { id: { in: [params.actorId, params.targetUserId] } },
+    select: { id: true, name: true },
+  });
+  const actorName = names.find(user => user.id === params.actorId)?.name ?? null;
+  const previousAssigneeName = names.find(user => user.id === params.targetUserId)?.name ?? null;
   const activities = await tx.activityLog.createManyAndReturn({
     data: assignedTasks.map((task) => ({
       workspaceId: params.workspaceId,
@@ -118,6 +125,9 @@ const unassignUserWorkspaceTasks = async (
       entityId: task.id,
       metadata: {
         previousAssigneeId: params.targetUserId,
+        actorName,
+        previousAssigneeName,
+        newAssigneeName: null,
         newAssigneeId: null,
         reason: params.reason,
       },
@@ -152,6 +162,9 @@ const unassignUserWorkspaceTasks = async (
     });
   }
 
+  notifications.push(...await watcherNotifications(
+    tx, params.workspaceId, params.actorId, assignedTasks, "unassigned", [params.targetUserId],
+  ));
   return { unassignedTasks: assignedTasks, notifications };
 };
 
@@ -578,6 +591,9 @@ export const removeWorkspaceMember = async (
       },
     });
 
+    await tx.taskWatcher.deleteMany({
+      where: { userId: target.userId, task: { board: { workspaceId } } },
+    });
     await tx.workspaceMember.delete({ where: { id: target.id } });
     return {
       result: { removedMember: target },

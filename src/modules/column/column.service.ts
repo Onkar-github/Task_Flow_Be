@@ -1,5 +1,6 @@
+import { clearTargetNotifications } from "../notification/cleanup.js";
 
-import { Prisma } from "../../generated/prisma/client.js";
+import { Prisma, type ColumnCategory } from "../../generated/prisma/client.js";
 import { prisma } from "../../config/database.js";
 import { AppError } from "../../utils/app-error.js";
 import { handlePrismaError } from "../../utils/prisma-error.js";
@@ -122,10 +123,11 @@ export const createColumn = async (
 
         try {
             const createdColumn = await tx.boardColumn.create({
-                data: { name: input.name, boardId, position },
+                data: { name: input.name, category: input.category, boardId, position },
                 select: {
                     id: true,
                     name: true,
+                    category: true,
                     boardId: true,
                     position: true,
                     createdAt: true,
@@ -141,7 +143,7 @@ export const createColumn = async (
                 entityType: "COLUMN",
                 entityId: createdColumn.id,
                 metadata: {
-                    name: createdColumn.name,
+                    name: createdColumn.name, category: createdColumn.category,
                     position: createdColumn.position,
                 },
             });
@@ -164,7 +166,7 @@ export const createColumn = async (
         actorId: userId,
         entityId: createdColumn.id,
         metadata: {
-            name: createdColumn.name,
+            name: createdColumn.name, category: createdColumn.category,
             position: createdColumn.position,
         },
     });
@@ -197,6 +199,7 @@ export const getBoardColumns = async (
             select: {
                 id: true,
                 name: true,
+                category: true,
                 boardId: true,
                 position: true,
                 createdAt: true,
@@ -206,7 +209,22 @@ export const getBoardColumns = async (
     });
 };
 
-// Rename a column.
+// Called only while holding the parent board lock.
+const checkCategoryRemoval = async (
+    tx: Prisma.TransactionClient,
+    boardId: string,
+    column: { id: string; category: ColumnCategory },
+) => {
+    if (await tx.task.findFirst({ where: { columnId: column.id }, select: { id: true } })) {
+        throw new AppError("Move all tasks before deleting or reclassifying this column", 409);
+    }
+    const sibling = await tx.boardColumn.findFirst({
+        where: { boardId, category: column.category, id: { not: column.id } },
+        select: { id: true },
+    });
+    if (!sibling) throw new AppError("Board must retain a column in each category", 409);
+};
+
 export const updateColumn = async (
     workspaceId: string,
     boardId: string,
@@ -214,26 +232,34 @@ export const updateColumn = async (
     userId: string,
     input: UpdateColumnInput,
 ) => {
-    let changed = false;
-    let oldName = "";
+    const changes: Record<string, { old: string; new: string }> = {};
 
     const updatedColumn = await prisma.$transaction(async (tx) => {
         await lockActiveBoard(tx, userId, workspaceId, boardId, MANAGE_ROLES);
 
         const column = await tx.boardColumn.findFirst({
             where: { id: columnId, boardId },
-            select: { id: true, name: true },
+            select: { id: true, name: true, category: true },
         });
 
         if (!column) throw new AppError("Column not found", 404);
 
+        if (input.category && input.category !== column.category) {
+            await checkCategoryRemoval(tx, boardId, column);
+            changes.category = { old: column.category, new: input.category };
+        }
+        if (input.name && input.name !== column.name) {
+            changes.name = { old: column.name, new: input.name };
+        }
+
         try {
             const updatedColumn = await tx.boardColumn.update({
                 where: { id: columnId },
-                data: { name: input.name },
+                data: { name: input.name, category: input.category },
                 select: {
                     id: true,
                     name: true,
+                    category: true,
                     boardId: true,
                     position: true,
                     createdAt: true,
@@ -241,9 +267,7 @@ export const updateColumn = async (
                 },
             });
 
-            if (column.name !== updatedColumn.name) {
-                changed = true;
-                oldName = column.name;
+            if (Object.keys(changes).length) {
                 await createActivity(tx, {
                     workspaceId,
                     boardId,
@@ -251,11 +275,7 @@ export const updateColumn = async (
                     action: "COLUMN_UPDATED",
                     entityType: "COLUMN",
                     entityId: columnId,
-                    metadata: {
-                        changes: {
-                            name: { old: column.name, new: updatedColumn.name },
-                        },
-                    },
+                    metadata: { changes },
                 });
             }
 
@@ -271,14 +291,14 @@ export const updateColumn = async (
         }
     });
 
-    if (changed) {
+    if (Object.keys(changes).length) {
         emitBoardEvent("column:updated", {
             workspaceId,
             boardId,
             actorId: userId,
             entityId: columnId,
             metadata: {
-                changes: { name: { old: oldName, new: updatedColumn.name } },
+                changes,
             },
         });
     }
@@ -298,21 +318,16 @@ export const deleteColumn = async (
 
     const column = await tx.boardColumn.findFirst({
       where: { id: columnId, boardId },
-      select: { id: true, name: true, boardId: true },
+      select: { id: true, name: true, category: true, boardId: true },
     });
     if (!column) throw new AppError("Column not found", 404);
 
-    const taskCount = await tx.task.count({ where: { boardId, columnId } });
-    if (taskCount > 0) {
-      throw new AppError(
-        "Cannot delete a column that contains tasks. Move or delete its tasks first.",
-        409,
-      );
-    }
+    await checkCategoryRemoval(tx, boardId, column);
 
+    await clearTargetNotifications(tx, workspaceId, "COLUMN", columnId);
     const deletedColumn = await tx.boardColumn.delete({
       where: { id: columnId },
-      select: { id: true, name: true, boardId: true },
+      select: { id: true, name: true, category: true, boardId: true },
     });
 
     await createActivity(tx, {
@@ -407,6 +422,7 @@ export const reorderColumns = async (
             select: {
                 id: true,
                 name: true,
+                category: true,
                 boardId: true,
                 position: true,
                 createdAt: true,

@@ -1,3 +1,7 @@
+import { taskWhere, type TaskQuery } from "./task-query.js";
+import { clearTargetNotifications } from "../notification/cleanup.js";
+import { watcherNotifications } from "./watcher-notifications.js";
+import { workflowChange } from "./workflow.js";
 import { prisma } from "../../config/database.js";
 import { AppError } from "../../utils/app-error.js";
 import { Prisma, type Notification, type TaskPriority } from "../../generated/prisma/client.js";
@@ -23,10 +27,8 @@ const TASK_WRITE_ROLES = ["OWNER", "ADMIN", "MEMBER"] as const;
 const ASSIGNABLE_ROLES = ["OWNER", "ADMIN", "MEMBER"] as const;
 
 /**
- * Single-board task mutations lock only the parent Board row (FOR NO KEY UPDATE).
- * When a mutation also assigns a workspace member, it acquires a shared
- * Workspace lock first (Workspace -> Board) to serialize against concurrent
- * membership removal or role demotion.
+ * Take the shared Workspace lock before Board for task and watcher writes.
+ * This serializes membership and label cleanup against notification recipient selection.
  */
 const lockAndCheckBoard = async (
   tx: Prisma.TransactionClient,
@@ -48,19 +50,16 @@ const lockAndCheckBoard = async (
   return board;
 };
 
-const requireBoardRole = async (
+export const requireBoardRole = async (
   tx: Prisma.TransactionClient,
   workspaceId: string,
   boardId: string,
   userId: string,
   allowedRoles: readonly ("OWNER" | "ADMIN" | "MEMBER" | "VIEWER")[],
   lock = false,
-  lockWorkspaceForAssignment = false,
 ) => {
   if (lock) {
-    if (lockWorkspaceForAssignment) {
-      await lockWorkspaceShared(tx, workspaceId);
-    }
+    await lockWorkspaceShared(tx, workspaceId);
     await requireWorkspaceRole(tx, userId, workspaceId, allowedRoles);
     await lockAndCheckBoard(tx, workspaceId, boardId);
     return;
@@ -102,7 +101,7 @@ const ensureColumnBelongsToBoard = async (
 ) => {
   const column = await tx.boardColumn.findFirst({
     where: { id: columnId, boardId },
-    select: { id: true },
+    select: { id: true, name: true, category: true },
   });
   if (!column) throw new AppError("Column not found in this board", 404);
   return column;
@@ -185,8 +184,17 @@ const recordTaskAssignment = async (
     return [] as Notification[];
   }
 
+  if (newAssigneeId) {
+    await tx.taskWatcher.createMany({
+      data: [{ taskId, userId: newAssigneeId }], skipDuplicates: true,
+    });
+  }
   const createdNotifications: Notification[] = [];
   const isUnassigned = newAssigneeId === null;
+  const people = await tx.user.findMany({
+    where: { id: { in: [previousAssigneeId, newAssigneeId].filter((id): id is string => id !== null) } },
+    select: { id: true, name: true },
+  });
   const assignmentActivity = await createActivity(tx, {
     workspaceId,
     boardId,
@@ -196,7 +204,9 @@ const recordTaskAssignment = async (
     entityId: taskId,
     metadata: {
       previousAssigneeId,
+      previousAssigneeName: people.find(p => p.id === previousAssigneeId)?.name ?? null,
       newAssigneeId,
+      newAssigneeName: people.find(p => p.id === newAssigneeId)?.name ?? null,
     },
   });
 
@@ -241,10 +251,26 @@ const recordTaskAssignment = async (
   return createdNotifications;
 };
 
+async function resolveLabel(tx: Prisma.TransactionClient, workspaceId: string, id?: string | null) {
+  if (!id) return null;
+  const label = await tx.label.findFirst({ where: { id, workspaceId }, select: { id: true, name: true } });
+  if (!label) throw new AppError("Label not found in this workspace", 404);
+  return label;
+}
+
+const minutes = (hours?: number | null) => hours == null ? null : hours * 60;
+const hours = (value: number | null) => value === null ? null : value / 60;
+
+function taskResponse<T extends { estimatedMinutes: number | null }>(task: T) {
+  const { estimatedMinutes, ...rest } = task;
+  return { ...rest, estimatedHours: hours(estimatedMinutes) };
+}
+
 const taskInclude = {
+  label: { select: { id: true, name: true, color: true } },
   assignee: { select: { id: true, name: true, email: true } },
   createdBy: { select: { id: true, name: true, email: true } },
-  column: { select: { id: true, name: true, position: true } },
+  column: { select: { id: true, name: true, category: true, position: true } },
 } satisfies Prisma.TaskInclude;
 
 export const createTask = async (
@@ -261,9 +287,10 @@ export const createTask = async (
       userId,
       TASK_WRITE_ROLES,
       true,
-      Boolean(input.assigneeId),
     );
-    await ensureColumnBelongsToBoard(tx, boardId, input.columnId);
+    const column = await ensureColumnBelongsToBoard(tx, boardId, input.columnId);
+    const workflow = workflowChange(null, column);
+    const label = await resolveLabel(tx, workspaceId, input.labelId);
 
     if (input.assigneeId) {
       await verifyAssignableMember(tx, workspaceId, input.assigneeId);
@@ -277,6 +304,9 @@ export const createTask = async (
 
     const createdTask = await tx.task.create({
       data: {
+        ...workflow.timestamp,
+        labelId: label?.id ?? null,
+        estimatedMinutes: minutes(input.estimatedHours),
         title: input.title,
         description: input.description ?? null,
         priority: (input.priority ?? "MEDIUM") as TaskPriority,
@@ -290,6 +320,7 @@ export const createTask = async (
       select: { id: true },
     });
 
+    await tx.taskWatcher.create({ data: { taskId: createdTask.id, userId } });
     await createActivity(tx, {
       workspaceId,
       boardId,
@@ -298,6 +329,9 @@ export const createTask = async (
       entityType: "TASK",
       entityId: createdTask.id,
       metadata: {
+        ...workflow.metadata,
+        label,
+        estimatedHours: input.estimatedHours ?? null,
         title: input.title,
         priority: input.priority ?? "MEDIUM",
         columnId: input.columnId,
@@ -342,29 +376,52 @@ export const createTask = async (
     include: taskInclude,
   });
   if (!task) throw new AppError("Task not found", 404);
-  return task;
+  return taskResponse(task);
 };
 
 export const getBoardTasks = async (
   workspaceId: string,
   boardId: string,
   userId: string,
-  columnId?: string,
+  filters: TaskQuery = {},
 ) => {
-  // Keep authorization and active-board checks together, but perform relation
-  // loading after the transaction to avoid pg adapter query overlap warnings.
-  await prisma.$transaction(async (tx) => {
+  return prisma.$transaction(async tx => {
     await requireBoardRole(tx, workspaceId, boardId, userId, VIEW_ROLES);
-  });
-
-  return prisma.task.findMany({
-    where: { boardId, ...(columnId ? { columnId } : {}) },
-    orderBy: [
-      { columnId: "asc" },
-      { position: "asc" },
-    ],
-    include: taskInclude,
-  });
+    // Fetch one relation here and batch the others sequentially. Prisma can
+    // otherwise issue concurrent queries on the same pg transaction client.
+    const tasks = await tx.task.findMany({
+      where: taskWhere(boardId, filters, new Date()),
+      orderBy: [
+        { column: { position: "asc" } },
+        { columnId: "asc" },
+        { position: "asc" },
+        { createdAt: "asc" },
+        { id: "asc" },
+      ],
+      include: { column: taskInclude.column },
+    });
+    if (!tasks.length) return [];
+    const userIds = new Set<string>();
+    const labelIds = new Set<string>();
+    for (const task of tasks) {
+      userIds.add(task.createdById);
+      if (task.assigneeId) userIds.add(task.assigneeId);
+      if (task.labelId) labelIds.add(task.labelId);
+    }
+    const users = await tx.user.findMany({
+      where: { id: { in: [...userIds] } }, select: taskInclude.createdBy.select,
+    });
+    const labels = labelIds.size ? await tx.label.findMany({
+      where: { workspaceId, id: { in: [...labelIds] } }, select: taskInclude.label.select,
+    }) : [];
+    const people = new Map(users.map(u => [u.id, u]));
+    const catalog = new Map(labels.map(label => [label.id, label]));
+    return tasks.map(task => taskResponse({
+      ...task, createdBy: people.get(task.createdById)!,
+      assignee: task.assigneeId ? people.get(task.assigneeId)! : null,
+      label: task.labelId ? catalog.get(task.labelId)! : null,
+    }));
+  }, { isolationLevel: "RepeatableRead" });
 };
 
 export const getTaskById = async (
@@ -388,7 +445,7 @@ export const getTaskById = async (
     include: taskInclude,
   });
   if (!task) throw new AppError("Task not found", 404);
-  return task;
+  return taskResponse(task);
 };
 
 export const updateTask = async (
@@ -408,7 +465,6 @@ export const updateTask = async (
       userId,
       TASK_WRITE_ROLES,
       true,
-      Boolean(input.assigneeId),
     );
 
     const existingTask = await tx.task.findFirst({
@@ -419,6 +475,8 @@ export const updateTask = async (
         description: true,
         priority: true,
         dueDate: true,
+        estimatedMinutes: true,
+        label: { select: { id: true, name: true } },
         assigneeId: true,
       },
     });
@@ -429,6 +487,11 @@ export const updateTask = async (
     }
 
     const data: Prisma.TaskUpdateInput = {};
+    const label = await resolveLabel(tx, workspaceId, input.labelId);
+    if (input.labelId !== undefined) {
+      data.label = label ? { connect: { id: label.id } } : { disconnect: true };
+    }
+    if (input.estimatedHours !== undefined) data.estimatedMinutes = minutes(input.estimatedHours);
     if (input.title !== undefined) data.title = input.title;
     if (input.description !== undefined) data.description = input.description;
     if (input.priority !== undefined) data.priority = input.priority;
@@ -451,11 +514,18 @@ export const updateTask = async (
     // consumers can render precise, human-readable activity entries.
     const changes: Record<string, { old: string | number | null; new: string | number | null }> = {};
 
+    if (input.estimatedHours !== undefined && input.estimatedHours !== hours(existingTask.estimatedMinutes)) {
+      changes.estimatedHours = { old: hours(existingTask.estimatedMinutes), new: input.estimatedHours };
+    }
+    if (input.labelId !== undefined && (existingTask.label?.id ?? null) !== (label?.id ?? null)) {
+      changes.labelId = { old: existingTask.label?.id ?? null, new: label?.id ?? null };
+      changes.label = { old: existingTask.label?.name ?? null, new: label?.name ?? null };
+    }
     if (input.title !== undefined && input.title !== existingTask.title) {
       changes.title = { old: existingTask.title, new: input.title };
     }
     if (input.description !== undefined && input.description !== existingTask.description) {
-      changes.description = { old: existingTask.description, new: input.description };
+      changes.description = { old: existingTask.description === null ? null : "present", new: input.description === null ? null : "updated" };
     }
     if (input.priority !== undefined && input.priority !== existingTask.priority) {
       changes.priority = { old: existingTask.priority, new: input.priority };
@@ -494,6 +564,13 @@ export const updateTask = async (
           })
         : [];
 
+    if (Object.keys(changes).length ||
+        (input.assigneeId !== undefined && input.assigneeId !== existingTask.assigneeId)) {
+      pendingNotifications.push(...await watcherNotifications(
+        tx, workspaceId, userId, { id: taskId, title: input.title ?? existingTask.title },
+        "updated", pendingNotifications.map(n => n.recipientId),
+      ));
+    }
     eventMetadata = {
       changedFields: Object.keys(changes),
       assignmentChanged:
@@ -525,7 +602,7 @@ export const updateTask = async (
     include: taskInclude,
   });
   if (!task) throw new AppError("Task not found", 404);
-  return task;
+  return taskResponse(task);
 };
 
 export const deleteTask = async (
@@ -534,7 +611,7 @@ export const deleteTask = async (
   taskId: string,
   userId: string,
 ) => {
-  const deleted = await prisma.$transaction(async (tx) => {
+  const { deleted, pendingNotifications } = await prisma.$transaction(async (tx) => {
     await requireBoardRole(tx, workspaceId, boardId, userId, TASK_WRITE_ROLES, true);
 
     const task = await tx.task.findFirst({
@@ -543,27 +620,24 @@ export const deleteTask = async (
     });
     if (!task) throw new AppError("Task not found", 404);
 
+    await clearTargetNotifications(tx, workspaceId, "TASK", task.id);
+    const deletion = await createActivity(tx, {
+      workspaceId, boardId, actorId: userId, action: "TASK_DELETED",
+      entityType: "TASK", entityId: task.id,
+      metadata: { title: task.title, columnId: task.columnId },
+    });
+    const pendingNotifications = await watcherNotifications(
+      tx, workspaceId, userId, task, "deleted", [], deletion.id,
+    );
     const deleted = await tx.task.delete({
       where: { id: task.id },
       select: { id: true, title: true, boardId: true, columnId: true },
     });
 
-    await createActivity(tx, {
-      workspaceId,
-      boardId,
-      actorId: userId,
-      action: "TASK_DELETED",
-      entityType: "TASK",
-      entityId: deleted.id,
-      metadata: {
-        title: deleted.title,
-        columnId: deleted.columnId,
-      },
-    });
-
     await compactColumnPositions(tx, task.columnId);
-    return deleted;
+    return { deleted, pendingNotifications };
   });
+  emitNotificationsAfterCommit(pendingNotifications);
 
   emitBoardEvent("task:deleted", {
     workspaceId,
@@ -583,16 +657,17 @@ export const moveTask = async (
   userId: string,
   input: MoveTaskInput,
 ) => {
+  const notices: Notification[] = [];
   let moveMetadata: Record<string, unknown> = {};
   let hasChanged = false;
 
   const movedTaskId = await prisma.$transaction(async (tx) => {
     await requireBoardRole(tx, workspaceId, boardId, userId, TASK_WRITE_ROLES, true);
-    await ensureColumnBelongsToBoard(tx, boardId, input.targetColumnId);
+    const target = await ensureColumnBelongsToBoard(tx, boardId, input.targetColumnId);
 
     const task = await tx.task.findFirst({
       where: { id: taskId, boardId },
-      select: { id: true, columnId: true, position: true },
+      select: { id: true, columnId: true, position: true, title: true, column: taskInclude.column },
     });
     if (!task) throw new AppError("Task not found", 404);
 
@@ -625,10 +700,18 @@ export const moveTask = async (
     });
 
     if (!sameColumn) {
+      const workflow = workflowChange(task.column, target);
+      moveMetadata = workflow.metadata;
+      const transition = workflow.metadata.transition;
+      if (transition === "COMPLETED" || transition === "REOPENED") {
+        notices.push(...await watcherNotifications(
+          tx, workspaceId, userId, task, transition === "COMPLETED" ? "completed" : "reopened",
+        ));
+      }
       hasChanged = true;
       await tx.task.update({
         where: { id: taskId },
-        data: { columnId: input.targetColumnId, position: input.position },
+        data: { ...workflow.timestamp, columnId: input.targetColumnId, position: input.position },
       });
 
       const sourceUpdates = sourceTasks
@@ -657,8 +740,7 @@ export const moveTask = async (
         entityType: "TASK",
         entityId: taskId,
         metadata: {
-          previousColumnId: task.columnId,
-          newColumnId: input.targetColumnId,
+          ...workflow.metadata,
           newPosition: input.position,
         },
       });
@@ -676,6 +758,7 @@ export const moveTask = async (
     }
 
     moveMetadata = {
+      ...moveMetadata,
       previousColumnId: task.columnId,
       newColumnId: input.targetColumnId,
       previousPosition: task.position,
@@ -685,6 +768,7 @@ export const moveTask = async (
     return taskId;
   });
 
+  emitNotificationsAfterCommit(notices);
   if (hasChanged) {
     emitBoardEvent("task:moved", {
       workspaceId,
@@ -700,7 +784,7 @@ export const moveTask = async (
     include: taskInclude,
   });
   if (!task) throw new AppError("Task not found", 404);
-  return task;
+  return taskResponse(task);
 };
 
 export const reorderTasks = async (
@@ -774,7 +858,7 @@ export const reorderTasks = async (
   const reorderedTasks = reorderedTaskIds.map((id) => {
     const task = tasksById.get(id);
     if (!task) throw new AppError("Task not found after reordering", 404);
-    return task;
+    return taskResponse(task);
   });
 
   return reorderedTasks;

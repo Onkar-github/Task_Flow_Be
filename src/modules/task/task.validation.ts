@@ -17,6 +17,13 @@ const dueDateSchema = z.iso.datetime({
   error: "Due date must be a valid ISO 8601 datetime with timezone",
 }).nullable();
 
+// Largest quarter-hour estimate that fits a PostgreSQL integer in minutes.
+const maxHours = Math.floor(2_147_483_647 / 15) / 4;
+const details = {
+  estimatedHours: z.number().positive().multipleOf(0.25).max(maxHours).nullable().optional(),
+  labelId: z.uuid().nullable().optional(),
+};
+
 export const createTaskSchema = z
   .object({
     title: taskTitleSchema,
@@ -24,6 +31,7 @@ export const createTaskSchema = z
     columnId: z.uuid({ error: "Invalid column ID" }),
     priority: z.enum(["LOW", "MEDIUM", "HIGH", "URGENT"]).optional(),
     assigneeId: z.uuid({ error: "Invalid assignee ID" }).nullable().optional(),
+    ...details,
     dueDate: dueDateSchema.optional(),
   })
   .strict();
@@ -36,6 +44,7 @@ export const updateTaskSchema = z
     description: descriptionSchema.optional(),
     priority: z.enum(["LOW", "MEDIUM", "HIGH", "URGENT"]).optional(),
     assigneeId: z.uuid({ error: "Invalid assignee ID" }).nullable().optional(),
+    ...details,
     dueDate: dueDateSchema.optional(),
   })
   .strict()

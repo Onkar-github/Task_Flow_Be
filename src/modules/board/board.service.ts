@@ -1,3 +1,4 @@
+import { clearBoardNotifications } from "../notification/cleanup.js";
 
 import { prisma } from "../../config/database.js";
 import { AppError } from "../../utils/app-error.js";
@@ -42,9 +43,9 @@ export const createBoard = async (
           createdById: userId,
           columns: {
             create: [
-              { name: "To Do", position: 0 },
-              { name: "In Progress", position: 1 },
-              { name: "Done", position: 2 },
+              { name: "To Do", category: "TODO", position: 0 },
+              { name: "In Progress", category: "IN_PROGRESS", position: 1 },
+              { name: "Done", category: "DONE", position: 2 },
             ],
           },
         },
@@ -59,7 +60,7 @@ export const createBoard = async (
           updatedAt: true,
           columns: {
             orderBy: { position: "asc" },
-            select: { id: true, name: true, position: true },
+            select: { id: true, name: true, category: true, position: true },
           },
         },
       });
@@ -418,6 +419,7 @@ export const deleteBoard = async (
       );
     }
 
+    await clearBoardNotifications(tx, workspaceId, boardId);
     await tx.task.deleteMany({ where: { boardId } });
     await tx.boardColumn.deleteMany({ where: { boardId } });
 

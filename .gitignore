@@ -12,6 +12,12 @@ coverage/
 .env.*
 !.env.example
 
+# Local AI development tools
+.agents/
+.claude/
+.windsurf/
+skills-lock.json
+
 # Logs
 logs/
 *.log

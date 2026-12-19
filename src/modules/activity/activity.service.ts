@@ -1,3 +1,4 @@
+import { z } from "zod";
 import type {
   Prisma,
   ActivityAction,
@@ -144,6 +145,35 @@ const getActivityFeed = async (
 
   const hasMore = records.length > query.limit;
   const items = hasMore ? records.slice(0, query.limit) : records;
+  // Resolve older assignment events in one query. Only use current workspace
+  // members for fallback names, and never overwrite an event-time snapshot.
+  const legacyIds = new Set<string>();
+  const assignments = items.filter(item =>
+    item.action === "TASK_ASSIGNED" || item.action === "TASK_UNASSIGNED");
+  const fields = ["previousAssignee", "newAssignee"] as const;
+  for (const { metadata } of assignments) {
+    if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) continue;
+    for (const field of fields) {
+      const id = metadata[field + "Id"];
+      if (typeof id === "string" && !metadata[field + "Name"] && z.uuid().safeParse(id).success) {
+        legacyIds.add(id);
+      }
+    }
+  }
+  if (legacyIds.size) {
+    const users = await prisma.user.findMany({
+      where: { id: { in: [...legacyIds] }, memberships: { some: { workspaceId: scope.workspaceId } } },
+      select: { id: true, name: true },
+    });
+    const names = new Map(users.map(user => [user.id, user.name]));
+    for (const { metadata } of assignments) {
+      if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) continue;
+      for (const field of fields) {
+        const id = metadata[field + "Id"];
+        if (typeof id === "string") metadata[field + "Name"] ??= names.get(id) ?? null;
+      }
+    }
+  }
   const lastItem = items.at(-1);
 
   return {
@@ -175,6 +205,14 @@ export const createActivity = async (
   tx: Prisma.TransactionClient,
   data: CreateActivityInput,
 ) => {
+  let metadata = data.metadata;
+  if (data.entityType === "TASK" && data.actorId && metadata &&
+      typeof metadata === "object" && !Array.isArray(metadata)) {
+    const actor = await tx.user.findUniqueOrThrow({
+      where: { id: data.actorId }, select: { name: true },
+    });
+    metadata = { ...metadata, actorName: actor.name };
+  }
   return tx.activityLog.create({
     data: {
       workspaceId: data.workspaceId,
@@ -183,9 +221,7 @@ export const createActivity = async (
       action: data.action,
       entityType: data.entityType,
       entityId: data.entityId,
-      ...(data.metadata !== undefined
-        ? { metadata: data.metadata }
-        : {}),
+      ...(metadata !== undefined ? { metadata } : {}),
     },
   });
 };

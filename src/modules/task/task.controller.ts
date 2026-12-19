@@ -1,5 +1,6 @@
+import { watchers } from "./watcher.service.js";
 import type { RequestHandler } from "express";
-import { z } from "zod";
+import { taskQuerySchema } from "./task-query.js";
 import { getRouteParam, getAuthenticatedUserId } from "../../utils/request-helpers.js";
 
 import {
@@ -17,10 +18,6 @@ import {
   reorderTasks,
   updateTask,
 } from "./task.service.js";
-
-const taskQuerySchema = z.object({
-  columnId: z.uuid().optional(),
-});
 
 export const createTaskController: RequestHandler = async (req, res) => {
   const workspaceId = getRouteParam(req.params.workspaceId, "workspace ID");
@@ -40,9 +37,9 @@ export const getBoardTasksController: RequestHandler = async (req, res) => {
   const workspaceId = getRouteParam(req.params.workspaceId, "workspace ID");
   const boardId = getRouteParam(req.params.boardId, "board ID");
   const userId = getAuthenticatedUserId(req.session.userId);
-  const { columnId } = taskQuerySchema.parse(req.query);
+  const query = taskQuerySchema.parse(req.query);
 
-  const tasks = await getBoardTasks(workspaceId, boardId, userId, columnId);
+  const tasks = await getBoardTasks(workspaceId, boardId, userId, query);
   res.status(200).json({ success: true, data: tasks });
 };
 
@@ -119,4 +116,17 @@ export const reorderTasksController: RequestHandler = async (req, res) => {
     message: "Tasks reordered successfully",
     data: tasks,
   });
+};
+
+export const watchersController: RequestHandler = async (req, res) => {
+  const data = await watchers({
+    workspaceId: getRouteParam(req.params.workspaceId, "workspace ID"),
+    boardId: getRouteParam(req.params.boardId, "board ID"),
+    taskId: getRouteParam(req.params.taskId, "task ID"),
+    actorId: getAuthenticatedUserId(req.session.userId),
+  }, req.method === "GET" ? undefined : {
+    userId: getRouteParam(req.params.userId, "user ID"),
+    subscribe: req.method === "PUT",
+  });
+  res.json({ success: true, data });
 };

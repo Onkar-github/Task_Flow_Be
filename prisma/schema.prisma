@@ -43,6 +43,8 @@ enum ActivityAction {
   TASK_ASSIGNED
   TASK_UNASSIGNED
   TASK_DELETED
+  WATCHER_ADDED
+  WATCHER_REMOVED
 }
 
 enum ActivityEntityType {
@@ -59,6 +61,7 @@ enum NotificationType {
   WORKSPACE_INVITATION
   ROLE_CHANGED
   TASK_MENTIONED
+  TASK_WATCHED_UPDATE
 }
 
 model Session {
@@ -71,6 +74,7 @@ model Session {
 }
 
 model User {
+  watchedTasks TaskWatcher[]
   id           String @id @default(uuid()) @db.Uuid
   name         String
   email        String @unique
@@ -89,6 +93,7 @@ model User {
 }
 
 model Workspace {
+  labels Label[]
   id   String @id @default(uuid()) @db.Uuid
   name String
   slug String @unique
@@ -141,7 +146,14 @@ model Board {
   @@index([createdById])
 }
 
+enum ColumnCategory {
+  TODO
+  IN_PROGRESS
+  DONE
+}
+
 model BoardColumn {
+  category ColumnCategory
   id       String @id @default(uuid()) @db.Uuid
   name     String
   position Int    @default(0)
@@ -159,7 +171,34 @@ model BoardColumn {
   @@index([boardId, position])
 }
 
+model Label {
+  id          String    @id @default(uuid()) @db.Uuid
+  workspaceId String    @db.Uuid
+  name        String
+  color       String
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  tasks       Task[]
+
+  // Case-insensitive uniqueness is enforced by a SQL expression index.
+}
+
+model TaskWatcher {
+  taskId    String   @db.Uuid
+  userId    String   @db.Uuid
+  createdAt DateTime @default(now())
+  task      Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([taskId, userId])
+  @@index([userId])
+}
+
 model Task {
+  estimatedMinutes Int?
+  labelId          String?       @db.Uuid
+  label            Label?        @relation(fields: [labelId], references: [id], onDelete: SetNull)
+  watchers         TaskWatcher[]
+
   id          String       @id @default(uuid()) @db.Uuid
   title       String
   description String?
@@ -171,6 +210,7 @@ model Task {
   assigneeId  String? @db.Uuid
   createdById String  @db.Uuid
 
+  completedAt DateTime?
   dueDate   DateTime?
   createdAt DateTime  @default(now())
   updatedAt DateTime  @updatedAt
@@ -182,6 +222,7 @@ model Task {
 
   @@index([boardId, columnId])
   @@index([columnId, position])
+  @@index([labelId])
   @@index([assigneeId])
   @@index([createdById])
   @@index([dueDate])
@@ -222,7 +263,7 @@ model Notification {
   message String
 
   entityType ActivityEntityType?
-  // Intentionally not a foreign key: notifications can retain a historical target reference.
+  // Polymorphic links are cleared on deletion. Deletion notices have no target.
   entityId   String?             @db.Uuid
 
   isRead    Boolean   @default(false)
@@ -236,6 +277,7 @@ model Notification {
 
   @@index([recipientId, isRead, createdAt, id])
   @@index([activityLogId])
+  @@index([workspaceId, entityType, entityId])
 }
 
 model BoardNote {

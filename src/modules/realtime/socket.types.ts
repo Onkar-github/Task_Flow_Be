@@ -68,6 +68,7 @@ export interface ServerToClientEvents {
   "column:deleted": (payload: RealtimeEventPayload) => void;
   "column:reordered": (payload: RealtimeEventPayload) => void;
   "task:created": (payload: RealtimeEventPayload) => void;
+  "labels:changed": (payload: { workspaceId: string; labelId: string }) => void;
   "task:updated": (payload: RealtimeEventPayload) => void;
   "task:deleted": (payload: RealtimeEventPayload) => void;
   "task:moved": (payload: RealtimeEventPayload) => void;

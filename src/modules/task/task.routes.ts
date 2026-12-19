@@ -8,6 +8,7 @@ import {
   moveTaskController,
   reorderTasksController,
   updateTaskController,
+  watchersController,
 } from "./task.controller.js";
 
 const router = Router();
@@ -41,5 +42,10 @@ router.delete(
   "/workspaces/:workspaceId/boards/:boardId/tasks/:taskId",
   deleteTaskController,
 );
+
+const watcherPath = "/workspaces/:workspaceId/boards/:boardId/tasks/:taskId/watchers";
+router.get(watcherPath, watchersController);
+router.put(watcherPath + "/:userId", watchersController);
+router.delete(watcherPath + "/:userId", watchersController);
 
 export default router;

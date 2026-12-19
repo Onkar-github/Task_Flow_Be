@@ -1,7 +1,10 @@
 
 import { z } from "zod";
 
+const category = z.enum(["TODO", "IN_PROGRESS", "DONE"]);
+
 export const createColumnSchema = z.object({
+  category,
   name: z
     .string()
     .trim()
@@ -13,6 +16,7 @@ export type CreateColumnInput = z.infer<typeof createColumnSchema>;
 
 export const updateColumnSchema = z
   .object({
+    category: category.optional(),
     name: z
       .string()
       .trim()
@@ -20,7 +24,7 @@ export const updateColumnSchema = z
       .max(50, "Column name cannot exceed 50 characters")
       .optional(),
   })
-  .refine((data) => data.name !== undefined, {
+  .refine((data) => data.name !== undefined || data.category !== undefined, {
     message: "At least one field must be provided",
   });
 

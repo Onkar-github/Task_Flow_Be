@@ -186,3 +186,7 @@ export const revokeSessionSockets = async (sessionId: string) => {
     console.error("Failed to disconnect sockets for logged-out session:", error);
   }
 };
+
+export function emitLabelsChanged(workspaceId: string, labelId: string) {
+  io?.to(getWorkspaceRoomName(workspaceId)).emit("labels:changed", { workspaceId, labelId });
+}
