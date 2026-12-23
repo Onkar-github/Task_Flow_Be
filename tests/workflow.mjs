@@ -80,6 +80,7 @@ try {
       assert.equal(c.category, c.name === "QA Test" ? "IN_PROGRESS" : "DONE");
     }
   }
+  assert.equal((await prisma.task.findFirstOrThrow()).taskKey, "TES-1");
   const { id: w } = await prisma.workspace.findFirstOrThrow();
   const { id: owner } = await prisma.user.findFirstOrThrow();
   const user = name => prisma.user.create({ data: { name, email: name.toLowerCase()+"@example.org", passwordHash: "unused" } });
@@ -99,6 +100,7 @@ try {
   const task = await tasks.createTask(w,b,owner,{ title:"Check", columnId:todo.id, assigneeId:member });
   await assert.rejects(remove(todo.id), /Move all/);
   await assert.rejects(change(todo.id,"DONE"), /Move all/);
+  assert.equal(task.taskKey, "TES-2");
   const move = (dest,actor=owner) => tasks.moveTask(w,b,task.id,actor,{targetColumnId:dest.id,position:0});
   await assert.rejects(move(done,viewer));
   await move(progress);
@@ -111,6 +113,16 @@ try {
   await move(progress);
   const history = await getTaskActivity(w,b,task.id,viewer,{limit:50});
   const events = history.items.map(i=>i.metadata);
+  assert.ok(events.every(m=>m.taskKey==="TES-2" && m.taskTitle==="Check"));
+  const oldMove=history.items.find(e=>e.metadata.transition==="MOVED" && e.metadata.previousColumnId===todo.id);
+  const {taskKey,taskTitle,...oldFields}=oldMove.metadata;
+  await prisma.activityLog.update({where:{id:oldMove.id},data:{metadata:oldFields}});
+  const {getBoardActivity}=await import("../src/modules/activity/activity.service.ts");
+  const oldPage=await getBoardActivity(w,b,viewer,{limit:50});
+  const recovered=oldPage.items.find(e=>e.id===oldMove.id).metadata;
+  assert.equal(recovered.taskTitle,"Check");
+  assert.equal(recovered.taskKey,"TES-2");
+  assert.equal(recovered.previousColumnName,todo.name);
   assert.equal(events.filter(e=>e.transition==="REOPENED").length,2);
   assert.equal(events.filter(e=>e.completionEvent).length,2);
   assert.equal(events.filter(e=>e.transition==="MOVED").length,2);
@@ -129,13 +141,26 @@ try {
     data:{metadata:{newAssigneeId:member}},
   });
   const legacy = await getTaskActivity(w,b,task.id,viewer,{limit:50});
-  assert.ok(legacy.items.some(e=>e.metadata.newAssigneeName==="Renamed member"));
+  assert.ok(legacy.items.some(e=>e.metadata.newAssigneeName==="Renamed member"&&e.metadata.taskKey===task.taskKey));
   await change(extra.id,"TODO");
   const race = await Promise.allSettled([remove(todo.id),change(extra.id,"IN_PROGRESS")]);
   assert.equal(race.filter(r=>r.status==="fulfilled").length,1);
   assert.equal(await prisma.boardColumn.count({where:{boardId:b,category:"TODO"}}),1);
+  const { testAi } = await import("./ai.mjs");
+  await testAi(prisma,w,b,owner,viewer);
   const { checkDetails } = await import("./task-details.mjs");
   await checkDetails(prisma,w,b,owner,member,viewer,progress,done);
+  const spaces = await import("../src/modules/workspace/workspace.service.ts");
+  const team = await spaces.createWorkspace({ name:"AI Task Flow", taskPrefix:"ATF" }, owner);
+  await assert.rejects(spaces.createWorkspace({ name:"Another", taskPrefix:"ATF" }, owner), /ATF2/);
+  const boardsForKeys = await Promise.all(["First","Second"].map(name => createBoard(team.id,owner,{name})));
+  const created = await Promise.all(boardsForKeys.map(board =>
+    tasks.createTask(team.id,board.id,owner,{title:"Same title",columnId:board.columns[0].id})));
+  assert.deepEqual(created.map(t=>t.taskKey).sort(),["ATF-1","ATF-2"]);
+  await spaces.updateWorkspace(team.id,owner,{name:"Renamed"});
+  const found = await tasks.getBoardTasks(team.id,boardsForKeys[0].id,owner,{search:created[0].taskKey.toLowerCase()});
+  assert.equal(found[0].id,created[0].id);
+  assert.equal((await tasks.getBoardTasks(team.id,boardsForKeys[1].id,owner,{search:created[0].taskKey})).length,0);
   console.log("Workflow migration, permissions, transitions, history and concurrency passed");
 } finally {
   await prisma?.$disconnect();

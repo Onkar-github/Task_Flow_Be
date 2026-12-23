@@ -8,6 +8,7 @@
     "dev": "tsx watch src/server.ts",
     "build": "tsc -p tsconfig.json",
     "start": "node dist/server.js",
+    "test": "node --env-file=.env --import tsx tests/workflow.mjs",
     "test:phase4": "node --env-file=.env --import tsx tests/workflow.mjs",
     "typecheck": "tsc --noEmit",
     "postinstall": "prisma skills sync || exit 0"

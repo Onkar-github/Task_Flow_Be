@@ -75,9 +75,9 @@ model Session {
 
 model User {
   watchedTasks TaskWatcher[]
-  id           String @id @default(uuid()) @db.Uuid
+  id           String        @id @default(uuid()) @db.Uuid
   name         String
-  email        String @unique
+  email        String        @unique
   passwordHash String
 
   createdAt DateTime @default(now())
@@ -92,11 +92,20 @@ model User {
   notificationsActed    Notification[]    @relation("NotificationActor")
 }
 
+model TaskCounter {
+  workspaceId String @id @db.Uuid
+  lastNumber Int @default(0)
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+}
+
 model Workspace {
-  labels Label[]
-  id   String @id @default(uuid()) @db.Uuid
-  name String
-  slug String @unique
+  taskPrefix String @unique
+  counter TaskCounter?
+  aiUsage AiUsageLog[]
+  labels  Label[]
+  id      String       @id @default(uuid()) @db.Uuid
+  name    String
+  slug    String       @unique
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -154,9 +163,9 @@ enum ColumnCategory {
 
 model BoardColumn {
   category ColumnCategory
-  id       String @id @default(uuid()) @db.Uuid
+  id       String         @id @default(uuid()) @db.Uuid
   name     String
-  position Int    @default(0)
+  position Int            @default(0)
 
   boardId String @db.Uuid
 
@@ -194,6 +203,7 @@ model TaskWatcher {
 }
 
 model Task {
+  taskKey String @unique
   estimatedMinutes Int?
   labelId          String?       @db.Uuid
   label            Label?        @relation(fields: [labelId], references: [id], onDelete: SetNull)
@@ -211,9 +221,9 @@ model Task {
   createdById String  @db.Uuid
 
   completedAt DateTime?
-  dueDate   DateTime?
-  createdAt DateTime  @default(now())
-  updatedAt DateTime  @updatedAt
+  dueDate     DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
 
   board     Board       @relation(fields: [boardId], references: [id], onDelete: Restrict)
   column    BoardColumn @relation(fields: [columnId, boardId], references: [id, boardId], onDelete: Restrict)
@@ -292,4 +302,25 @@ model BoardNote {
   board     Board     @relation(fields: [boardId], references: [id], onDelete: Cascade)
 
   @@index([workspaceId])
+}
+
+model AiUsageLog {
+  id           String    @id @default(uuid()) @db.Uuid
+  workspaceId  String    @db.Uuid
+  userId       String    @db.Uuid
+  boardId      String    @db.Uuid
+  operation    String
+  provider     String
+  model        String?
+  status       String    @default("PENDING")
+  inputTokens  Int?
+  outputTokens Int?
+  totalTokens  Int?
+  createdAt    DateTime  @default(now())
+  finishedAt   DateTime?
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, createdAt])
+  @@index([userId, createdAt])
 }

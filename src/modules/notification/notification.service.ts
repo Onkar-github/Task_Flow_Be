@@ -155,8 +155,25 @@ export const getNotifications = async (
   const items = hasMore ? records.slice(0, query.limit) : records;
   const lastItem = items.at(-1);
 
+  // Resolve all targets in one query, without exposing tasks after membership loss.
+  const ids = items.flatMap(n => n.entityType === "TASK" && n.entityId ? [n.entityId] : []);
+  const targets = ids.length ? await prisma.task.findMany({
+    where: {
+      id: { in: ids },
+      board: { archivedAt: null, workspace: { members: { some: { userId: recipientId } } } },
+    },
+    select: { id: true, taskKey: true, title: true, boardId: true, board: { select: { workspaceId: true } } },
+  }) : [];
+  const byId = new Map(targets.map(t => [t.id, t]));
+
   return {
-    items,
+    ...(!cursor && { totalCount: await prisma.notification.count({ where: { recipientId } }) }),
+    items: items.map(n => {
+      const target = n.entityType === "TASK" && n.entityId ? byId.get(n.entityId) : null;
+      return { ...n, task: target && target.board.workspaceId === n.workspaceId
+        ? { id: target.id, taskKey: target.taskKey, title: target.title, boardId: target.boardId }
+        : null };
+    }),
     pageInfo: {
       hasMore,
       nextCursor:

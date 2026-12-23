@@ -246,7 +246,7 @@ export const updateBoard = async (
           action: "BOARD_UPDATED",
           entityType: "BOARD",
           entityId: boardId,
-          metadata: { changes: eventChanges },
+          metadata: { name: updatedBoard.name, changes: eventChanges },
         });
       }
 

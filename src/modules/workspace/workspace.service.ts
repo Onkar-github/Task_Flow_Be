@@ -80,6 +80,7 @@ const unassignUserWorkspaceTasks = async (
     select: {
       id: true,
       title: true,
+      taskKey: true,
       boardId: true,
     },
   });
@@ -124,6 +125,7 @@ const unassignUserWorkspaceTasks = async (
       entityType: "TASK",
       entityId: task.id,
       metadata: {
+        taskTitle: task.title, taskKey: task.taskKey,
         previousAssigneeId: params.targetUserId,
         actorName,
         previousAssigneeName,
@@ -168,6 +170,12 @@ const unassignUserWorkspaceTasks = async (
   return { unassignedTasks: assignedTasks, notifications };
 };
 
+function suggestPrefix(name: string) {
+  const words = name.toUpperCase().match(/[A-Z0-9]+/g) ?? [];
+  const base = words.length > 1 ? words.map(word => word[0]).join("") : words[0]?.slice(0, 3) ?? "";
+  return (/^[A-Z]/.test(base) ? base : "WS" + base).slice(0, 8);
+}
+
 export const createWorkspace = async (
   input: CreateWorkspaceInput,
   userId: string,
@@ -196,10 +204,23 @@ export const createWorkspace = async (
           suffix++;
         }
 
+        const base = input.taskPrefix ?? suggestPrefix(input.name);
+        let taskPrefix = base;
+        let number = 2;
+        while (await tx.workspace.findUnique({ where: { taskPrefix }, select: { id: true } })) {
+          const tail = String(number++);
+          taskPrefix = base.slice(0, 10 - tail.length) + tail;
+        }
+        if (input.taskPrefix && taskPrefix !== base) {
+          throw new AppError("Prefix " + base + " is taken. Try " + taskPrefix + " or choose another prefix.", 409);
+        }
+
         const workspace = await tx.workspace.create({
           data: {
             name: input.name,
             slug,
+            taskPrefix,
+            counter: { create: {} },
             members: {
               create: { userId, role: "OWNER" },
             },
@@ -208,6 +229,7 @@ export const createWorkspace = async (
             id: true,
             name: true,
             slug: true,
+            taskPrefix: true,
             createdAt: true,
             members: {
               where: { userId },
@@ -220,6 +242,7 @@ export const createWorkspace = async (
           id: workspace.id,
           name: workspace.name,
           slug: workspace.slug,
+          taskPrefix: workspace.taskPrefix,
           createdAt: workspace.createdAt,
           role: workspace.members[0]?.role,
           joinedAt: workspace.members[0]?.joinedAt,
@@ -247,6 +270,7 @@ export const getUserWorkspaces = async (userId: string) => {
       id: true,
       name: true,
       slug: true,
+      taskPrefix: true,
       createdAt: true,
       updatedAt: true,
       members: {
@@ -261,6 +285,7 @@ export const getUserWorkspaces = async (userId: string) => {
     id: workspace.id,
     name: workspace.name,
     slug: workspace.slug,
+    taskPrefix: workspace.taskPrefix,
     createdAt: workspace.createdAt,
     updatedAt: workspace.updatedAt,
     role: workspace.members[0]?.role,
@@ -281,6 +306,7 @@ export const getWorkspaceById = async (
       id: true,
       name: true,
       slug: true,
+      taskPrefix: true,
       createdAt: true,
       updatedAt: true,
       members: {
@@ -296,6 +322,7 @@ export const getWorkspaceById = async (
     id: workspace.id,
     name: workspace.name,
     slug: workspace.slug,
+    taskPrefix: workspace.taskPrefix,
     createdAt: workspace.createdAt,
     updatedAt: workspace.updatedAt,
     role: workspace.members[0]?.role,
@@ -326,6 +353,7 @@ export const updateWorkspace = async (
         id: true,
         name: true,
         slug: true,
+        taskPrefix: true,
         createdAt: true,
         updatedAt: true,
       },

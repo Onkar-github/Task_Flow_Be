@@ -302,8 +302,17 @@ export const createTask = async (
     });
     const position = (lastTask._max.position ?? -1) + 1;
 
+    // The workspace is share-locked. Serialize numbers on a separate row
+    // so concurrent boards never need to upgrade the workspace lock.
+    const { taskPrefix } = await tx.workspace.findUniqueOrThrow({
+      where: { id: workspaceId }, select: { taskPrefix: true },
+    });
+    const { lastNumber } = await tx.taskCounter.update({
+      where: { workspaceId }, data: { lastNumber: { increment: 1 } },
+    });
     const createdTask = await tx.task.create({
       data: {
+        taskKey: taskPrefix + "-" + lastNumber,
         ...workflow.timestamp,
         labelId: label?.id ?? null,
         estimatedMinutes: minutes(input.estimatedHours),

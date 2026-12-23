@@ -6,7 +6,7 @@ This repository is the API and realtime server. The UI lives in `Task_Flow_Web`.
 
 ## Implementation status
 
-The backend implements Phases 1–4, including active board analytics. AI, completion trends and workspace analytics are planned.
+The backend implements Phases 1–6.
 
 ## Setup and verification
 
@@ -23,6 +23,24 @@ npm run build
 The Phase 4 suite creates and removes a disposable PostgreSQL database on the configured server. Use a development account with database creation privileges. Fixtures and migrations run only in the disposable database.
 
 Before deployment, back up the target database and review the workflow mappings and the cleanup of orphaned notifications. The migration aborts on unrecognized columns or missing categories. Apply approved migrations with `npx prisma migrate deploy` before starting the updated code with `npm run dev` or `npm start` after building.
+
+## AI features (Phase 5)
+
+Apply the AI usage migration before enabling AI. Set AI_PROVIDER to disabled (default), stub (deterministic offline fixtures), or gemini. Gemini requires a server-only GEMINI_API_KEY and a GEMINI_MODEL identifier supporting structured JSON output. Missing credentials disable generation. Disabled or unavailable providers return 503.
+
+Use POST with an authenticated session and X-CSRF-Token. Paths below are relative to /api/v1/workspaces/:workspaceId/boards/:boardId.
+
+| Path | JSON body | Result |
+| --- | --- | --- |
+| /ai/task-draft | `{"prompt":"Fix sign-in errors on mobile"}` | Editable task and acceptance criteria |
+| /tasks/:taskId/ai/breakdown | `{}` | Two to five independent suggestions |
+| /ai/summary | `{}` | Overview, risks, next actions and calculated metrics |
+
+All roles can request summaries. Only task editors can draft or break down work. Responses identify the provider. Review and edit the returned data.task or data.suggestions[i].task, then submit each approved task to the normal POST /tasks endpoint. Criteria are included in the description. No suggestion is saved automatically.
+
+Live mode sends the prompt or selected task details plus available option names to Gemini for drafting or breakdown. Board summaries send aggregate metrics and up to 40 open task titles with temporary reference numbers. The server calculates risks and resolves suggestions to tasks on the board. Use stub mode for local demos without external calls. Default quotas are 10 per user and 50 per workspace in a rolling hour. Local limits return 429, invalid output 502 and timeout 504.
+
+Run `npm test` to exercise the backend including mocked Gemini responses and concurrency checks in a disposable database. No provider credentials are needed.
 
 ## Board queries
 
@@ -49,6 +67,13 @@ TODAY covers the UTC calendar day. OVERDUE and UPCOMING exclude DONE and undated
 
 Analytics returns `data.summary`, `workflow`, `columns`, `priority`, `assigneeWorkload`, `unassignedWorkload` and `estimation` with a common `asOf` timestamp. Completion is a percentage rounded to two decimals. Estimates use decimal hours with unestimated tasks counted separately. Workload includes assignees with matching tasks and a separate unassigned bucket.
 
+## Extended analytics
+
+All workspace roles can use both authenticated GET routes.
+
+- `/api/v1/workspaces/:workspaceId/boards/:boardId/analytics/completion-trends` returns seven UTC calendar days through today, oldest first. Direct creation in DONE and every entry into DONE count once. Moves between DONE columns add nothing. Task deletion preserves events. Days with legacy records lacking workflow metadata carry `incompleteHistory: true`. Display those counts as partial.
+- `/api/v1/workspaces/:workspaceId/analytics` returns activeBoardCount, summary, boards, assigneeWorkload and unassignedWorkload. Includes empty active boards. Completion percentage uses total completed tasks divided by total tasks. Hours include known estimates only.
+
 ## Engineering constraints
 
 - Modular monolith: domain logic separate from HTTP handlers
@@ -70,3 +95,10 @@ Read before writing code:
 ## License
 
 Not specified yet.
+
+
+## Phase 7 task keys
+
+Apply the reviewed migration 20261220000000_task_keys before running this version against an existing database. It assigns keys to existing tasks, including archived boards. Generate the matching client with `npx prisma generate`. The migration is transactional and locks Workspace and Task during backfill. Schedule the deployment accordingly.
+
+POST /api/v1/workspaces accepts an optional taskPrefix, for example ENG. A taken explicit prefix returns 409 with an alternative. Task responses include taskKey. Use the existing board search parameter to find ENG-1 and keep using UUIDs in routes.

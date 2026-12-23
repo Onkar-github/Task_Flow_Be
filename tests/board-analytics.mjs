@@ -3,7 +3,7 @@ import { dueWhere } from "../src/modules/task/task-query.ts";
 
 export async function checkBoardAnalytics(db, { admin, edit, read, owner, member, viewer, root, b }) {
   const { id: workspaceId } = await db.workspace.create({
-    data: { name: "Reports", slug: "reports", members: { create: [
+    data: { name: "Reports", slug: "reports", taskPrefix: "REP", counter: { create: {} }, members: { create: [
       { userId: owner, role: "OWNER" }, { userId: member, role: "MEMBER" },
     ] } },
   });
@@ -24,10 +24,14 @@ export async function checkBoardAnalytics(db, { admin, edit, read, owner, member
   const date = days => new Date(now.getTime() + days * day).toISOString();
 
   assert.equal((await fetch(root + "/workspaces/" + workspaceId + analytics)).status, 401);
+  await asViewer("GET","/analytics",undefined,404);
   await asViewer("GET", analytics, undefined, 404);
   await asViewer("GET", tasks, undefined, 404);
   await asOwner("GET", "/boards/" + b + "/analytics", undefined, 404);
   await db.workspaceMember.create({ data: { workspaceId, userId: viewer, role: "VIEWER" } });
+  const trends = analytics + "/completion-trends";
+  const workspace = () => asViewer("GET","/analytics");
+  assert.equal((await workspace()).summary.completionPercentage,0);
   const empty = await summary();
   assert.equal(empty.summary.totalTasks, 0);
   assert.equal(empty.summary.completionPercentage, 0);
@@ -54,6 +58,15 @@ export async function checkBoardAnalytics(db, { admin, edit, read, owner, member
     estimatedHours:4, assigneeId:member, dueDate:date(8),
   });
 
+  const trend = await asViewer("GET",trends);
+  assert.equal(trend.days.length,7);
+  assert.equal(trend.totalCompletionEvents,2);
+  assert.equal(trend.days[0].completionEvents,0);
+  const rollup = await workspace();
+  assert.equal(rollup.summary.remainingEstimatedHours,6.75);
+  assert.equal(rollup.summary.overdueTasks,1);
+  assert.equal(rollup.summary.upcomingTasks,1);
+  assert.equal(rollup.summary.completionPercentage,33.33);
   const report = await summary();
   assert.deepEqual(report.workflow, { TODO:2, IN_PROGRESS:2, DONE:2 });
   assert.deepEqual(report.priority, { LOW:1, MEDIUM:3, HIGH:1, URGENT:1 });
@@ -120,11 +133,20 @@ export async function checkBoardAnalytics(db, { admin, edit, read, owner, member
   assert.ok(await db.activityLog.count({where:{entityId:past.id,action:"TASK_DELETED"}}));
   assert.equal((await summary()).summary.totalTasks,5);
 
+  await asMember("PATCH",tasks+"/"+closed.id+"/move",{targetColumnId:done.id,position:0});
+  await asMember("PATCH",tasks+"/"+closed.id+"/move",{targetColumnId:released.id,position:0});
+  assert.equal((await asViewer("GET",trends)).totalCompletionEvents,3);
   const other = await createBoard("Other");
   const otherTask = await asOwner("POST","/boards/"+other.id+"/tasks",{
     columnId:other.columns[0].id,title:"Keep",assigneeId:member,labelId:label.id,
   },201);
+  const combined = await workspace();
+  assert.equal(combined.activeBoardCount,2);
+  assert.equal(combined.summary.totalTasks,6);
+  assert.equal(combined.assigneeWorkload[0].totalTasks,3);
   await asOwner("PATCH",path+"/archive");
+  assert.equal((await workspace()).summary.totalTasks,1);
+  await asViewer("GET",trends,undefined,404);
   await asViewer("GET",analytics,undefined,404);
   await asViewer("GET",tasks,undefined,404);
   await asOwner("PATCH",path+"/restore");

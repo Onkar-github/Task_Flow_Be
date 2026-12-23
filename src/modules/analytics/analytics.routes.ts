@@ -1,3 +1,4 @@
+import { completionTrends, workspaceAnalytics } from "./extended.service.js";
 import { Router } from "express";
 import { requireAuth } from "../auth/auth.middleware.js";
 import { getAuthenticatedUserId, getRouteParam } from "../../utils/request-helpers.js";
@@ -11,6 +12,23 @@ router.get("/workspaces/:workspaceId/boards/:boardId/analytics", requireAuth, as
     getRouteParam(req.params.boardId, "board ID"),
     getAuthenticatedUserId(req.session.userId),
     taskQuerySchema.parse(req.query),
+  );
+  res.json({ success: true, data });
+});
+
+router.get("/workspaces/:workspaceId/boards/:boardId/analytics/completion-trends", requireAuth, async (req, res) => {
+  const data = await completionTrends(
+    getRouteParam(req.params.workspaceId, "workspace ID"),
+    getRouteParam(req.params.boardId, "board ID"),
+    getAuthenticatedUserId(req.session.userId),
+  );
+  res.json({ success: true, data });
+});
+
+router.get("/workspaces/:workspaceId/analytics", requireAuth, async (req, res) => {
+  const data = await workspaceAnalytics(
+    getRouteParam(req.params.workspaceId, "workspace ID"),
+    getAuthenticatedUserId(req.session.userId),
   );
   res.json({ success: true, data });
 });

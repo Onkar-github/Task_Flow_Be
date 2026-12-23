@@ -275,7 +275,7 @@ export const updateColumn = async (
                     action: "COLUMN_UPDATED",
                     entityType: "COLUMN",
                     entityId: columnId,
-                    metadata: { changes },
+                    metadata: { name: updatedColumn.name, changes },
                 });
             }
 

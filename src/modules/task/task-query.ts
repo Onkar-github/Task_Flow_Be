@@ -22,6 +22,7 @@ export const taskQuerySchema = z.strictObject({
   category: values(z.enum(ColumnCategory)),
   labelId: idList,
   labelIds: idList,
+  estimate: z.enum(["SET", "MISSING"]).optional(),
   due: values(due),
   dueFrom: instant,
   dueTo: instant,
@@ -65,13 +66,14 @@ export function taskWhere(boardId: string, q: TaskQuery, now: Date): Prisma.Task
   if (q.assigneeId) and.push({ assigneeId: { in: q.assigneeId } });
   if (q.unassigned !== undefined) and.push({ assigneeId: q.unassigned ? null : { not: null } });
   if (labels) and.push({ labelId: { in: labels } });
+  if (q.estimate) and.push({ estimatedMinutes: q.estimate === "SET" ? { not: null } : null });
   if (q.due) and.push({ OR: q.due.map(kind => dueWhere(kind, now)) });
   if (q.dueFrom || q.dueTo) and.push({ dueDate: { gte: q.dueFrom, lte: q.dueTo } });
   if (q.search) {
     // Prisma uses ILIKE on PostgreSQL. Treat user-supplied wildcards literally.
     const contains = q.search.replace(/[\\%_]/g, ch => "\\" + ch);
     const text = { contains, mode: "insensitive" as const };
-    and.push({ OR: [{ title: text }, { description: text }] });
+    and.push({ OR: [{ title: text }, { description: text }, { taskKey: q.search.toUpperCase() }] });
   }
   return { boardId, AND: and };
 }

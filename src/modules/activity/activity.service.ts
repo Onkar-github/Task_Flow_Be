@@ -145,12 +145,47 @@ const getActivityFeed = async (
 
   const hasMore = records.length > query.limit;
   const items = hasMore ? records.slice(0, query.limit) : records;
+  // Fill gaps in pre-key events in batches, within the authorized board.
+  // Prefer the original snapshot even if a task has since been renamed.
+  if (scope.kind !== "workspace") {
+    const events = items.filter(item => item.entityType === "TASK");
+    const ids = [...new Set(events.flatMap(item => {
+      const m = item.metadata;
+      return m && typeof m === "object" && !Array.isArray(m) && m.taskKey && m.taskTitle ? [] : [item.entityId];
+    }))];
+    if (ids.length) {
+      const tasks = await prisma.task.findMany({
+        where: { boardId: scope.boardId, id: { in: ids } },
+        select: { id: true, taskKey: true, title: true },
+      });
+      const identities = new Map<string, { taskKey?: string; title: string }>(tasks.map(t => [t.id,t]));
+      const missing = ids.filter(id => !identities.has(id));
+      if (missing.length) {
+        const deleted = await prisma.activityLog.findMany({
+          where: { workspaceId: scope.workspaceId, boardId: scope.boardId, entityType: "TASK",
+            entityId: { in: missing }, action: "TASK_DELETED" },
+          select: { entityId: true, metadata: true },
+        });
+        for (const {entityId, metadata: m} of deleted) {
+          if (m && typeof m === "object" && !Array.isArray(m) && typeof m.title === "string") {
+            identities.set(entityId, { title: m.title, ...(typeof m.taskKey === "string" ? { taskKey:m.taskKey } : {}) });
+          }
+        }
+      }
+      for (const item of events) {
+        const identity = identities.get(item.entityId);
+        if (!identity) continue;
+        const m = item.metadata && typeof item.metadata === "object" && !Array.isArray(item.metadata) ? item.metadata : {};
+        item.metadata = { ...m, taskKey: m.taskKey ?? identity.taskKey ?? null,
+          taskTitle: m.taskTitle ?? m.title ?? identity.title };
+      }
+    }
+  }
   // Resolve older assignment events in one query. Only use current workspace
   // members for fallback names, and never overwrite an event-time snapshot.
   const legacyIds = new Set<string>();
-  const assignments = items.filter(item =>
-    item.action === "TASK_ASSIGNED" || item.action === "TASK_UNASSIGNED");
-  const fields = ["previousAssignee", "newAssignee"] as const;
+  const assignments = items.filter(item => item.entityType === "TASK");
+  const fields = ["previousAssignee", "newAssignee", "watcher"] as const;
   for (const { metadata } of assignments) {
     if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) continue;
     for (const field of fields) {
@@ -206,6 +241,14 @@ export const createActivity = async (
   data: CreateActivityInput,
 ) => {
   let metadata = data.metadata;
+  if (data.entityType === "TASK" && data.boardId) {
+    const task = await tx.task.findFirstOrThrow({
+      where: { id: data.entityId, boardId: data.boardId },
+      select: { taskKey: true, title: true },
+    });
+    metadata = { ...(metadata && typeof metadata === "object" ? metadata : {}),
+      taskKey: task.taskKey, taskTitle: task.title };
+  }
   if (data.entityType === "TASK" && data.actorId && metadata &&
       typeof metadata === "object" && !Array.isArray(metadata)) {
     const actor = await tx.user.findUniqueOrThrow({

@@ -45,7 +45,7 @@ export async function checkDetails(prisma, w, b, owner, member, viewer, progress
     await admin("POST", "/labels", { name:"BUG", color }, 409);
     assert.equal((await read("GET", "/labels")).length, 1);
     const foreign = await prisma.label.create({ data: {
-      workspace: { create: { name:"Other", slug:"other" } }, name:"Bug", color,
+      workspace: { create: { name:"Other", slug:"other", taskPrefix:"OTH", counter:{create:{}} } }, name:"Bug", color,
     } });
     const base = "/boards/" + b + "/tasks";
     const input = { title:"Feature", columnId:progress.id, assigneeId:owner, labelId:label.id };
@@ -54,6 +54,8 @@ export async function checkDetails(prisma, w, b, owner, member, viewer, progress
     }
     const task = await admin("POST", base, { ...input, estimatedHours:2.5 }, 201);
     const path = base + "/" + task.id;
+    const { checkAiRoutes } = await import("./ai.mjs");
+    await checkAiRoutes(prisma, admin, edit, read, b, task.id);
     const watchers = path + "/watchers";
     assert.equal(task.estimatedHours, 2.5);
     assert.equal(task.label.name, "Bug");
@@ -93,6 +95,8 @@ export async function checkDetails(prisma, w, b, owner, member, viewer, progress
     assert.equal((await edit("GET",path)).label,null);
     const events = await prisma.activityLog.findMany({where:{entityId:task.id}});
     assert.equal(events.filter(e=>e.action==="WATCHER_ADDED").length,1);
+    assert.ok(events.filter(e=>e.action.startsWith("WATCHER_")).every(e=>
+      e.metadata.taskKey===task.taskKey && e.metadata.watcherName && e.metadata.taskTitle));
     assert.equal(events.filter(e=>e.action==="WATCHER_REMOVED").length,1);
     assert.ok(events.some(e=>e.metadata.changes?.estimatedHours?.old===2.5));
     assert.ok(events.some(e=>e.metadata.changes?.label?.old==="Bug"));

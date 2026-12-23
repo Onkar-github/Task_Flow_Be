@@ -70,6 +70,13 @@ const envSchema = z.object({
   PORT: z.coerce.number().int().positive().default(5000),
 
   DATABASE_URL: z.url(),
+  AI_PROVIDER: z.enum(["disabled", "stub", "gemini"]).default("disabled"),
+  GEMINI_API_KEY: z.string().trim().optional(),
+  GEMINI_MODEL: z.string().trim().optional(),
+  AI_TIMEOUT_MS: z.coerce.number().int().positive().max(120000).default(15000),
+  AI_USER_LIMIT: z.coerce.number().int().positive().default(10),
+  AI_WORKSPACE_LIMIT: z.coerce.number().int().positive().default(50),
+  AI_WINDOW_MS: z.coerce.number().int().positive().max(86400000).default(3600000),
 
   SESSION_SECRET: z.string().min(32),
 
