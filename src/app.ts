@@ -1,4 +1,5 @@
 import aiRouter from "./modules/ai/ai.routes.js";
+import standups from "./modules/standup/routes.js";
 import analyticsRouter from "./modules/analytics/analytics.routes.js";
 import labelRouter from "./modules/label/label.routes.js";
 import express, {
@@ -49,6 +50,7 @@ app.use(csrfProtectionMiddleware);
 app.use("/api/v1/health", healthRouter);
 app.use("/api/v1/database", databaseRouter);
 app.use("/api/v1/auth", authRouter);
+app.use("/api/v1/workspaces/:workspaceId/standups", standups);
 app.use("/api/v1/workspaces/:workspaceId/labels", labelRouter);
 app.use("/api/v1/workspaces", workspaceRouter);
 app.use("/api/v1/workspaces/:workspaceId/boards/:boardId", aiRouter);

@@ -72,6 +72,18 @@ const unassignUserWorkspaceTasks = async (
     reason: "MEMBER_REMOVED" | "ROLE_DEMOTED_TO_VIEWER";
   },
 ) => {
+  // Keep historical submissions while removing future standup obligations.
+  const groups = await tx.standupGroup.findMany({
+    where: {workspaceId: params.workspaceId, participants: {has: params.targetUserId}},
+  });
+  for (const group of groups) {
+    const participants = group.participants.filter(id=>id!==params.targetUserId);
+    await tx.standupGroup.update({where:{id:group.id},data:{participants}});
+    await tx.standupMeeting.updateMany({
+      where:{groupId:group.id,cutoff:{gte:new Date()},updates:{none:{userId:params.targetUserId}}},
+      data:{participants},
+    });
+  }
   const assignedTasks = await tx.task.findMany({
     where: {
       assigneeId: params.targetUserId,

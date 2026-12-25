@@ -7,7 +7,7 @@ import { configuredProvider, ProviderFailure, type AiProvider } from "./ai.provi
 
 const scopeSchema = z.strictObject({
   workspaceId: z.uuid(), boardId: z.uuid(), userId: z.uuid(),
-  operation: z.enum(["TASK_DRAFT", "TASK_BREAKDOWN", "BOARD_SUMMARY"]),
+  operation: z.enum(["TASK_DRAFT", "TASK_BREAKDOWN", "BOARD_SUMMARY", "STANDUP"]),
 });
 type Scope = z.infer<typeof scopeSchema>;
 
@@ -22,7 +22,7 @@ export async function runAi<T>(
   const text = z.string().trim().min(1).max(16000).parse(input);
   const roles = operation === "BOARD_SUMMARY"
     ? ["OWNER", "ADMIN", "MEMBER", "VIEWER"] as const
-    : ["OWNER", "ADMIN", "MEMBER"] as const;
+    : operation === "STANDUP" ? ["OWNER", "ADMIN"] as const : ["OWNER", "ADMIN", "MEMBER"] as const;
   const authorize = () => prisma.$transaction(tx =>
     requireBoardRole(tx, workspaceId, boardId, userId, roles));
   const unavailable = () => new AppError("AI is currently unavailable", 503);

@@ -1,4 +1,5 @@
 import { createServer } from "node:http";
+import { startStandups } from "./modules/standup/schedule.js";
 
 import app from "./app.js";
 import { prisma } from "./config/database.js";
@@ -13,6 +14,7 @@ import { initializeSocket } from "./config/socket.js";
 const httpServer = createServer(app);
 const io = initializeSocket(httpServer);
 initializeHocuspocus(httpServer);
+const stopStandups = startStandups();
 
 httpServer.listen(env.PORT, () => {
   console.log(
@@ -37,6 +39,7 @@ const shutdown = async (signal: string) => {
   console.log(`${signal} received. Shutting down server...`);
 
   try {
+    await stopStandups();
     await shutdownHocuspocus();
 
     await new Promise<void>((resolve) => {

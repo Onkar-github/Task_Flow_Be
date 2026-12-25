@@ -62,6 +62,7 @@ enum NotificationType {
   ROLE_CHANGED
   TASK_MENTIONED
   TASK_WATCHED_UPDATE
+  STANDUP_REMINDER
 }
 
 model Session {
@@ -99,6 +100,8 @@ model TaskCounter {
 }
 
 model Workspace {
+  standups StandupGroup[]
+  recaps StandupRecap[]
   taskPrefix String @unique
   counter TaskCounter?
   aiUsage AiUsageLog[]
@@ -323,4 +326,77 @@ model AiUsageLog {
 
   @@index([workspaceId, createdAt])
   @@index([userId, createdAt])
+}
+
+model StandupGroup {
+  id String @id @default(uuid()) @db.Uuid
+  workspaceId String @db.Uuid
+  workspace Workspace @relation(fields:[workspaceId],references:[id],onDelete:Cascade)
+  name String
+  zone String
+  time String
+  days Int[]
+  boards String[] @db.Uuid
+  participants String[] @db.Uuid
+  reminders Boolean @default(true)
+  active Boolean @default(true)
+  createdAt DateTime @default(now())
+  meetings StandupMeeting[]
+  blockers StandupBlocker[]
+  @@unique([workspaceId,name])
+}
+
+model StandupMeeting {
+  id String @id @default(uuid()) @db.Uuid
+  groupId String @db.Uuid
+  group StandupGroup @relation(fields:[groupId],references:[id],onDelete:Cascade)
+  day String
+  start DateTime
+  cutoff DateTime
+  boards String[] @db.Uuid
+  participants String[] @db.Uuid
+  reminded Boolean @default(false)
+  updates StandupUpdate[]
+  @@unique([groupId,day])
+  @@index([cutoff])
+}
+
+model StandupUpdate {
+  meetingId String @db.Uuid
+  meeting StandupMeeting @relation(fields:[meetingId],references:[id],onDelete:Cascade)
+  userId String @db.Uuid
+  items Json
+  history Json @default("[]")
+  privateNote String
+  submittedAt DateTime @default(now())
+  revisedAt DateTime @updatedAt
+  @@id([meetingId,userId])
+}
+
+model StandupBlocker {
+  id String @id @default(uuid()) @db.Uuid
+  groupId String @db.Uuid
+  group StandupGroup @relation(fields:[groupId],references:[id],onDelete:Cascade)
+  authorId String @db.Uuid
+  taskId String @db.Uuid
+  prerequisiteId String? @db.Uuid
+  reason String
+  createdAt DateTime @default(now())
+  resolvedAt DateTime?
+  resolvedBy String? @db.Uuid
+  @@index([groupId,resolvedAt])
+}
+
+model StandupRecap {
+  id String @id @default(uuid()) @db.Uuid
+  workspaceId String @db.Uuid
+  workspace Workspace @relation(fields:[workspaceId],references:[id],onDelete:Cascade)
+  scope String
+  day String
+  revision Int
+  summary String
+  notes String
+  authorId String @db.Uuid
+  createdAt DateTime @default(now())
+  @@unique([workspaceId,day,scope,revision])
 }

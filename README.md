@@ -102,3 +102,17 @@ Not specified yet.
 Apply the reviewed migration 20261220000000_task_keys before running this version against an existing database. It assigns keys to existing tasks, including archived boards. Generate the matching client with `npx prisma generate`. The migration is transactional and locks Workspace and Task during backfill. Schedule the deployment accordingly.
 
 POST /api/v1/workspaces accepts an optional taskPrefix, for example ENG. A taken explicit prefix returns 409 with an alternative. Task responses include taskKey. Use the existing board search parameter to find ENG-1 and keep using UUIDs in routes.
+
+## Team standups
+
+Before starting the updated backend, review pending migrations with `npx prisma migrate status`, apply them with `npx prisma migrate deploy` and run `npx prisma generate`. This release requires `20261224000000_team_standups`. The running API server checks for due reminders every 30 seconds. After a restart it can deliver missed reminders less than a day old.
+
+Open **Standups → New group** as an owner or admin. Select active boards, participants, meeting days, local time and time zone. Participants can submit once the previous scheduled meeting time has passed. They can revise a submission later. The group roster determines who owes a submission. Board rows show relevant tasks and updates. People without board activity can still appear in the group's pending list.
+
+The first recorded open-to-Done transition credits the assignee and estimate captured at completion. Later completions appear as rework. Older records without a snapshot remain unknown. Estimated hours measure completed task estimates, not time worked.
+
+Use **Report blocker** to link a task to another board's prerequisite. When the prerequisite reaches Done, the team verifies the handoff and confirms resolution. Open blockers carry over. The dashboard refreshes every 20 seconds.
+
+Shared submissions and published recaps are workspace-readable. The author, owners and admins can read private context. AI drafts use shared updates, group and board names, calculated totals, task keys and blocker details. They use the existing AI provider and quota. Review notes are public when saved. A manual recap can be saved without AI.
+
+Meeting updates and recap revisions expire after 90 days. Resolved blockers expire 90 days after resolution. Deleting the workspace removes its standup records.

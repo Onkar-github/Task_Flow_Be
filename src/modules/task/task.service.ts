@@ -676,7 +676,8 @@ export const moveTask = async (
 
     const task = await tx.task.findFirst({
       where: { id: taskId, boardId },
-      select: { id: true, columnId: true, position: true, title: true, column: taskInclude.column },
+      select: { id: true, columnId: true, position: true, title: true, column: taskInclude.column,
+        estimatedMinutes: true, assigneeId: true, taskKey: true },
     });
     if (!task) throw new AppError("Task not found", 404);
 
@@ -750,6 +751,10 @@ export const moveTask = async (
         entityId: taskId,
         metadata: {
           ...workflow.metadata,
+          ...(transition === "COMPLETED" ? {
+            completedByAssignee: task.assigneeId, completedMinutes: task.estimatedMinutes,
+            taskKey: task.taskKey, taskTitle: task.title,
+          } : {}),
           newPosition: input.position,
         },
       });
